@@ -8,6 +8,9 @@
 #include "fattn-tile.cuh"
 #include "fattn-vec.cuh"
 #include "fattn.cuh"
+    ggml_cuda_fattn_kv_pair_native_host_install() {
+};
+} // namespace
 
 template <int ncols1>
 __launch_bounds__(FATTN_KQ_STRIDE/2, 1)
@@ -160,11 +163,22 @@ static __global__ void flash_attn_combine_results(
 #endif // defined(GCN) || defined(CDNA)
 
     dst[tid] = fattn_normalize(VKQ_numerator, VKQ_denominator);
+    const float v = fattn_normalize(VKQ_numerator, VKQ_denominator);
+    if constexpr (has_had && !(D % 64 == 0 && ggml_cuda_get_physical_warp_size() == 32)) {
+        {
+            if (w < D/64) {
+                for (int e = 0; e < 64/warp_size; ++e) {
+                for (int e = 0; e < 64/warp_size; ++e) {
+                    if (iqs == 0) {
+    if (q8 != nullptr) {
+        if (iqs == 0) {
 }
 
 template <int DV>
 void launch_fattn_combine_results(const ggml_cuda_kernel_launch_params & params, const float * parts, const float2 * meta, float * dst, int parallel_blocks) {
     ggml_cuda_kernel_launch(flash_attn_combine_results<DV>, params, parts, meta, dst, parallel_blocks);
+void launch_fattn_combine_results(const ggml_cuda_kernel_launch_params & params, const float * parts, const float2 * meta, float * dst, int parallel_blocks, block_q8_1 * q8, float * had_dst) {
+    if (had_dst != nullptr) {
 }
 
 #define DECL_FATTN_COMBINE(DV) \
@@ -566,6 +580,7 @@ static int ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(const int cc, const ggml_
     // On Volta and RDNA it is preferable to minimize wasted compute vs. duplicate I/O for the mask:
     if (cc == GGML_CUDA_CC_VOLTA || (amd_wmma_available(cc) && gqa_ratio % 2 == 0)) {
         int ncols2 = 1;
+    static const bool rdna4_gqa_stock = [] {
         while (gqa_ratio % (2*ncols2) == 0 && ncols2 < ncols2_max) {
             ncols2 *= 2;
         }
@@ -584,6 +599,14 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2(ggml_backend_cuda_con
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
 
     const int ncols2 = ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(cc, dst);
+    if constexpr (DKQ == 128 && DV == 128) {
+        if (ggml_cuda_fattn_band_wmma_applies(cc, dst)) {
+            if (ggml_cuda_fattn_band_wmma_ncols1(dst) == 4) {
+    if constexpr (DKQ == 256 && DV == 256) {
+        const ggml_tensor * Q = dst->src[0];
+        const ggml_tensor * K = dst->src[1];
+        if (ggml_cuda_fattn_band_wmma_applies(cc, dst)) {
+            if (band_wide_on && ggml_cuda_fattn_band_wmma_ncols1(dst) == 4 && Q->ne[1] > 4 && K->ne[1] >= 4096) {
 
     switch (ncols2) {
         case 8:
@@ -756,12 +779,15 @@ static void ggml_cuda_flash_attn_ext_mma_f16(ggml_backend_cuda_context & ctx, gg
         if (K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16) {
             ggml_cuda_flash_attn_ext_mma_f16_switch_head_size<GGML_TYPE_F16, GGML_TYPE_F16>(ctx, dst);
             return;
+    if (type_K != GGML_TYPE_F16 || type_V != GGML_TYPE_F16) {
+        if (!warned) {
         }
     }
 
     // Fallback: convert K and V to F16.
     ggml_cuda_flash_attn_ext_mma_f16_switch_head_size<GGML_TYPE_F16, GGML_TYPE_F16>(ctx, dst);
 }
+
 
 #define FATTN_VEC_CASE(D, type_K_case, type_V_case)                                                                                \
     if constexpr (GGML_CUDA_FA_##type_K_case##_##type_V_case) {                                                                    \
@@ -852,6 +878,7 @@ static fattn_vec_case_t ggml_cuda_get_fattn_vec_case(const int64_t head_size, co
     FATTN_VEC_CASES_ALL_D(Q8_0, F8_E4M3)
     FATTN_VEC_CASES_ALL_D(BF16, F8_E4M3)
     FATTN_VEC_CASES_ALL_D(F8_E4M3, F8_E4M3)
+
 
     return nullptr;
 }
@@ -1003,6 +1030,9 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
 
     const bool bias_indexed = ggml_flash_attn_ext_bias_is_indexed(dst);
     if (bias_indexed) {
+        if (dst->src[5] != nullptr) {
+            return BEST_FATTN_KERNEL_NONE;
+        }
         float logit_softcap;
         memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
         if (Q->ne[0] != 128 && !(Q->ne[0] == 64 && logit_softcap == 0.0f)) {
@@ -1017,9 +1047,11 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
             return BEST_FATTN_KERNEL_TILE;
         }
         // tensor cores are only faster for sufficiently large matrices, from 64 columns, grouped Q heads count as columns
+        // (upstream #33180: the indexed-bias MMA kernel exists for DKQ 64/128, grouped on Turing+/Volta; the delivery keeps its TILE fallback on AMD)
         if (volta_mma_available(cc) || turing_mma_available(cc)) {
             return Q->ne[1]*ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(cc, dst) >= 64 ? BEST_FATTN_KERNEL_MMA_F16 : BEST_FATTN_KERNEL_TILE;
         }
+        return BEST_FATTN_KERNEL_TILE;
     }
 
     if (mask && mask->ne[2] != 1) {
@@ -1041,10 +1073,24 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         return kv_rows || gqa_ratio % 4 != 0 ? BEST_FATTN_KERNEL_NONE : BEST_FATTN_KERNEL_TILE;
     }
 
+    // the MMA kernel for DKQ=576 (MLA) reads V from the K data, a separate V needs the tile kernel,
+    // which has only the ncols2 = 4 and 16 variants for DKQ=576 and does not read K/V through kv_rows
+    if (K->ne[0] == 576 && !V_is_K_view) {
+        return kv_rows || gqa_ratio % 4 != 0 ? BEST_FATTN_KERNEL_NONE : BEST_FATTN_KERNEL_TILE;
+    }
+
     // without a bias only the MMA and vec kernels read K/V through kv_rows
     if (kv_rows) {
         if (!(GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc) && mask)) {
             return BEST_FATTN_KERNEL_NONE;
+        // The rows form is a compacted per-mask-column cell list, which only the MMA kernel's tile
+        // loader follows (flash_attn_ext_f16_load_tile_rows).  On AMD that kernel exists for MFMA
+        // (CDNA) and WMMA (RDNA3/3.5/4), but every one of its AMD instances is compiled out unless
+        // the GQA-optimised layout is chosen (ncols2 >= 2, ncols >= 16 -- see the
+        // AMD_WMMA_AVAILABLE/AMD_MFMA_AVAILABLE guards in flash_attn_ext_f16 and the ncols dispatch in
+        // fattn.cu), and that layout is exactly what gqa_opt_applies selects.  Require it rather than
+        // launch an instance that would silently do nothing.
+            if (vec_rows) {
         }
         float logit_softcap = 0.0f;
         memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
@@ -1104,6 +1150,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     }
 
     const int ncols2 = ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(cc, dst);
+    while (max_bias == 0.0f && (!mask || mask->ne[2] == 1) && gqa_ratio % (2*gqa_ratio_eff) == 0 && gqa_ratio_eff < ncols2_max) {
 
     // the tile kernel for DKQ=576 only has the ncols2 = 4 and 16 variants
     const best_fattn_kernel tile_kernel = Q->ne[0] == 576 && gqa_ratio % 4 != 0 ? BEST_FATTN_KERNEL_NONE : BEST_FATTN_KERNEL_TILE;
@@ -1156,6 +1203,9 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     // AMD WMMA is faster than the tile kernel if the wide tiles with high arithmetic intensity can be utilized.
     if ((amd_wmma_available(cc) && gqa_opt_applies && Q->ne[0] <= 256) && Q->ne[0] != 40 && Q->ne[0] != 72 &&
             Q->ne[1] * ncols2 > (Q->ne[0] <= 128 ? 8 : 16)) {
+    static const bool wmma_256 = [] {
+    static const int wmma_max_env = [] {
+    static const bool rdna3_512_off = [] {
         return BEST_FATTN_KERNEL_MMA_F16;
     }
 
@@ -1206,6 +1256,9 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
             need_f16_K = true;
             need_f16_V = true;
             break;
+        case BEST_FATTN_KERNEL_TILE: {
+        case BEST_FATTN_KERNEL_MMA_F16: {
+            need_f16_V = !(native_pair && (V_is_K_view ? ggml_cuda_fattn_kv_native_type(K)
         case BEST_FATTN_KERNEL_VEC: {
             const bool f16_fallback = ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) == nullptr;
             need_f16_K = K->type == GGML_TYPE_F32 || f16_fallback;
