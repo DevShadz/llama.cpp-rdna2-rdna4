@@ -139,8 +139,6 @@ static inline bool ggml_cuda_fattn_kv_layout_ok(const ggml_tensor * t, const ggm
         return ggml_cuda_fattn_kv_##NAME##_supported(K) && ggml_cuda_fattn_kv_##NAME##_supported(V);      \
     }
 
-GGML_CUDA_FATTN_KV_NATIVE_ARM(q4_1,   GGML_TYPE_Q4_1)
-GGML_CUDA_FATTN_KV_NATIVE_ARM(q5_0,   GGML_TYPE_Q5_0)
 GGML_CUDA_FATTN_KV_NATIVE_ARM(q5_1,   GGML_TYPE_Q5_1)
 GGML_CUDA_FATTN_KV_NATIVE_ARM(iq4_nl, GGML_TYPE_IQ4_NL)
 
@@ -207,12 +205,6 @@ int ggml_cuda_fattn_kv_native_type(const ggml_tensor * t) {
     if (ggml_cuda_fattn_kv_q4_0_supported(t)) {
         return FATTN_KV_NATIVE_Q4_0;
     }
-    if (ggml_cuda_fattn_kv_q4_1_supported(t)) {
-        return FATTN_KV_NATIVE_Q4_1;
-    }
-    if (ggml_cuda_fattn_kv_q5_0_supported(t)) {
-        return FATTN_KV_NATIVE_Q5_0;
-    }
     if (ggml_cuda_fattn_kv_q5_1_supported(t)) {
         return FATTN_KV_NATIVE_Q5_1;
     }
@@ -275,7 +267,12 @@ bool ggml_cuda_fattn_tile_kv_mixed_ok(const ggml_tensor * K, const ggml_tensor *
 bool ggml_cuda_fattn_type_pair_compiled(const ggml_type type) {
     switch (type) {
         case GGML_TYPE_F16:     return GGML_CUDA_FA_F16_F16;
+        case GGML_TYPE_Q4_0:    return GGML_CUDA_FA_Q4_0_Q4_0;
+        case GGML_TYPE_Q5_1:    return GGML_CUDA_FA_Q5_1_Q5_1;
+        case GGML_TYPE_Q8_0:    return GGML_CUDA_FA_Q8_0_Q8_0;
         case GGML_TYPE_BF16:    return GGML_CUDA_FA_BF16_BF16;
+        case GGML_TYPE_IQ4_NL:  return GGML_CUDA_FA_IQ4_NL_IQ4_NL;
+        case GGML_TYPE_F8_E4M3: return GGML_CUDA_FA_F8_E4M3_F8_E4M3;
         default:                return false;
     }
 }
@@ -286,8 +283,6 @@ static inline ggml_type ggml_cuda_fattn_native_ggml_type(const int native_type) 
         case FATTN_KV_NATIVE_Q8_0:   return GGML_TYPE_Q8_0;
         case FATTN_KV_NATIVE_BF16:   return GGML_TYPE_BF16;
         case FATTN_KV_NATIVE_Q4_0:   return GGML_TYPE_Q4_0;
-        case FATTN_KV_NATIVE_Q4_1:   return GGML_TYPE_Q4_1;
-        case FATTN_KV_NATIVE_Q5_0:   return GGML_TYPE_Q5_0;
         case FATTN_KV_NATIVE_Q5_1:   return GGML_TYPE_Q5_1;
         case FATTN_KV_NATIVE_IQ4_NL: return GGML_TYPE_IQ4_NL;
         default:                     return GGML_TYPE_F16;

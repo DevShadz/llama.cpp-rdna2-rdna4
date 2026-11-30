@@ -26,13 +26,17 @@ bool   ggml_cuda_slab_configured();
 // Is the slab live on THIS device?  (The gate can be on while a device failed to create one.)  Used to
 // keep the generic OOM path from churning the arena, which cannot help under the slab.
 bool   ggml_cuda_slab_active    (int device);
-// May `[dst, dst+nbytes)` be the destination of a raw cross-device peer copy?  A peer copy into a slab range
-// the driver's grants do not cover FAULTS the GPU instead of returning an error (the grant is best effort:
-// three ~29 GiB slabs leave the peers no free VRAM to build it), and the slab check is process-wide because
-// a copy fails while ANY live slab's grants are incomplete -- even between two fully granted devices.  A
-// destination outside every slab is always fine (plain memory peer copies stage inside the driver).
+// May a raw cross-device peer copy run between `(src, src_physical)` and `(dst, dst_physical)` for `nbytes`?
+// A peer copy touching ANY slab or VMM-region range the driver's grants do not cover FAULTS the GPU or
+// access-violates inside HIP (Windows WDDM grants OWNER access only; Linux best-effort peer grants can be
+// refused under tight VRAM).  Both `src` and `dst` are checked against every live slab and every live VMM
+// region (`ggml_cuda_vmm_region_peer_copy_ok`), requiring BOTH the process-wide slab grant intersection
+// (existing 3-slab invariant) AND both physical copy endpoints (`src_physical`, `dst_physical`) -- catching
+// asymmetric configs where one GPU has an owner-only slab/VMM region and the peer fell back to plain
+// `cudaMalloc`.  When neither endpoint lies in a slab or VMM region, plain memory peer copies stage inside
+// the driver and return true.
 // false => stage the copy through pinned host memory.
-bool   ggml_cuda_slab_peer_copy_ok(const void * dst, size_t nbytes);
+bool   ggml_cuda_slab_peer_copy_ok(const void * dst, int dst_physical, const void * src, int src_physical, size_t nbytes);
 size_t ggml_cuda_slab_mapped_bytes_other(int exclude_device);
 // The slab declined because `work estimate + cache floor` does not fit.  The expert cache must then stream
 // the experts from the host instead of building an arena a wide prefill would have to evict wholesale.

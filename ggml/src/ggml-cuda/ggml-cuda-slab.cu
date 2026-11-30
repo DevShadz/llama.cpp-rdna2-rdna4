@@ -2,6 +2,7 @@
 // Split out of ggml-cuda.cu (an upstream hub); the API is declared in ggml-cuda-vmm.h.
 
 #include "ggml-cuda-vmm.h"
+#include "ggml-cuda-vmm-region.h"
 #include "common.cuh"
 #include "common-rdna-host.cuh"
 #include "ggml-cuda.h"
@@ -927,47 +928,82 @@ size_t ggml_cuda_slab_mapped_bytes_other(int exclude_device) {
     return total;
 }
 
-// May `[dst, dst+nbytes)` be the destination of a raw cross-device peer copy?  A peer copy into a slab range
-// the driver's grants do not cover FAULTS the GPU instead of returning an error (the grant is best effort:
-// three ~29 GiB slabs leave the peers no free VRAM to build it), and the slab check is process-wide because
-// a copy fails while ANY live slab's grants are incomplete -- even between two fully granted devices.  A
-// destination outside every slab is always fine (plain memory peer copies stage inside the driver).
+// May a raw cross-device peer copy run between `(src, src_physical)` and `(dst, dst_physical)` for `nbytes`?
+// A peer copy touching ANY slab range the driver's grants do not cover FAULTS the GPU (or access-violates
+// inside HIP) instead of returning an error, because the grant is best effort: three ~29 GiB slabs leave the
+// peers no free VRAM to build it, and Windows WDDM grants the OWNER access only.  Both endpoints are checked
+// against every live slab, and when either lies in one the query requires BOTH the process-wide grant
+// intersection (a copy fails while ANY live slab's grants are incomplete -- even between two fully granted
+// devices) AND both physical copy endpoints: asymmetric configs (one GPU holds an owner-only slab, its peer
+// fell back to plain `cudaMalloc`) are otherwise approved by a `pending` set that holds only the slabbed
+// device's bit.  Neither endpoint in a slab: plain memory peer copies stage inside the driver, so `true`.
 // false => stage the copy through pinned host memory.
-bool ggml_cuda_slab_peer_copy_ok(const void * dst, size_t nbytes) {
-    if (dst == nullptr || nbytes == 0) {
+bool ggml_cuda_slab_peer_copy_ok(const void * dst, int dst_physical, const void * src, int src_physical, size_t nbytes) {
+    if (nbytes == 0 || (dst == nullptr && src == nullptr)) {
         return true;
     }
-    std::lock_guard<std::mutex> lock(g_slab_mutex);
+    std::unique_lock<std::mutex> lock(g_slab_mutex);
     int      n_live  = 0;
-    uint32_t pending = 0;                         // device ids that have a live slab
+    uint32_t pending = 0;                         // physical ordinals that have a live slab (matches s.peer_mask)
     uint32_t common  = ~0u;                       // INTERSECT of every live slab's grant mask
     bool     in_slab = false;
-    const uintptr_t lo = (uintptr_t) dst;
-    const uintptr_t hi = lo + nbytes - 1;
+    const uintptr_t d_lo = (uintptr_t) dst;
+    const uintptr_t d_hi = d_lo + nbytes - 1;
+    const uintptr_t src_lo = (uintptr_t) src;
+    const uintptr_t src_hi = src_lo + nbytes - 1;
     for (int d = 0; d < GGML_CUDA_MAX_DEVICES; d++) {
         const ggml_cuda_slab & s = g_slabs[d];
         if (!s.inited || s.base == 0 || s.mapped == 0) {
             continue;
         }
         n_live++;
-        pending |= 1u << (uint32_t) d;
-        common  &= s.peer_mask;
+        const int phys = ggml_cuda_get_physical_device(d);
+        if (phys >= 0 && phys < 32) {
+            pending |= 1u << (uint32_t) phys;
+        }
+        common &= s.peer_mask;
         const uintptr_t s_lo = (uintptr_t) s.base;
         const uintptr_t s_hi = s_lo + s.mapped - 1;
-        if (hi >= s_lo && lo <= s_hi) {
+        if ((dst != nullptr && d_hi >= s_lo && d_lo <= s_hi) ||
+            (src != nullptr && src_hi >= s_lo && src_lo <= s_hi)) {
             in_slab = true;
         }
     }
     if (n_live == 0 || !in_slab) {
-        // Plain `cudaMalloc` memory: a peer copy there stages inside the driver and always works.
-        return true;
+        // Neither endpoint sits inside a live slab: plain `cudaMalloc` peer copies stage inside the driver,
+        // unless an endpoint lies inside a live VMM region (e.g. `--kv-window`) whose grants are incomplete.
+        lock.unlock();
+        return ggml_cuda_vmm_region_peer_copy_ok(dst, dst_physical, src, src_physical, nbytes);
     }
-    // The destination IS in a slab, so its peer-access grants decide it -- and the check is PROCESS-WIDE,
-    // not per-pair: measured on three ~28 GiB slabs (masks {0,1,2} / {0,1} / {0}), a peer copy between the
-    // TWO FULLY MUTUALLY GRANTED devices (0 -> 1) still fails `invalid argument` while a third slab's grants
-    // are incomplete, and succeeds once all grants complete (three 20 GiB slabs).  A wrong "yes" faults the
-    // GPU (uncatchable, process-killing), so the query is pessimistic on purpose.
-    return (common & pending) == pending;
+    // An endpoint IS in a slab, so its peer-access grants decide it -- both PROCESS-WIDE (measured on three
+    // ~28 GiB slabs with masks {0,1,2} / {0,1} / {0}, a peer copy between 0 -> 1 still fails `invalid argument`
+    // while a third slab's grants are incomplete) AND for BOTH physical endpoints of this copy: when only one
+    // GPU has an owner-only slab and its peer fell back to plain `cudaMalloc` (e.g. Windows WDDM commit cap),
+    // `pending` alone holds only the slabbed device's bit and would falsely approve the ungranted peer.
+    // A wrong "yes" faults the GPU or access-violates in HIP (uncatchable, process-killing).
+    uint32_t need = pending;
+    if (src_physical >= 0 && src_physical < 32) {
+        need |= 1u << (uint32_t) src_physical;
+    }
+    if (dst_physical >= 0 && dst_physical < 32) {
+        need |= 1u << (uint32_t) dst_physical;
+    }
+    if ((common & need) != need) {
+        // The answer is "stage" -- a pinned-host round trip that is otherwise INVISIBLE: a wrong "no" only
+        // costs bandwidth, so no text hash and no census can see this decision.  Name it once per
+        // (src, dst) physical pair at -lv 4 (DIAGNOSTIC.md section 1.3), which is what makes the guard
+        // non-vacuous on a box whose grants are refused (measured: three ~27 GiB slabs refuse 3 of the 6
+        // ordered grants, and every cross-device copy then stages).
+        static std::set<std::pair<int, int>> staged_warned;
+        if (staged_warned.insert({ src_physical, dst_physical }).second) {
+            GGML_LOG_INFO("%s: peer copy %d -> %d touches slab memory whose grants do not cover both ends "
+                          "(granted 0x%x, needed 0x%x); staging it through host memory\n",
+                          __func__, src_physical, dst_physical, common, need);
+        }
+        return false;
+    }
+    lock.unlock();
+    return ggml_cuda_vmm_region_peer_copy_ok(dst, dst_physical, src, src_physical, nbytes);
 }
 
 // The slab declined because `work estimate + cache floor` does not fit on this device (see
@@ -1989,7 +2025,9 @@ void * ggml_cuda_slab_arena_alloc(int device, size_t size) {
         }
         return (void *) (uintptr_t) ((char *) s.base + (run_off + run_sz - want));
     }
+    return nullptr;   // the arena region is full (the work pool may take more, or the cache is capped)
 }
+
 void ggml_cuda_slab_arena_free(int device, void * ptr, size_t size) {
     if (ptr == nullptr || size == 0) {
         return;
