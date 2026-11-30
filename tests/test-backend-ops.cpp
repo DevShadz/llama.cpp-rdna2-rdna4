@@ -6262,6 +6262,7 @@ struct test_gated_delta_net_cache_fusion : public test_case {
     const int64_t head_size;
     const int64_t n_seq_tokens;
     const int64_t n_seqs;
+    const int64_t K;       // snapshot slot count (>1): the delivery's snapshot form
     const bool    kda;
     const int64_t n_slots; // >0: use GET_ROWS(state_cache, s_copy) with non-zero slot index
 
@@ -14056,6 +14057,37 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 32, 509, 2112, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 32, 509, 2112, {1, 1}, {1, 1}));
+    // RDNA4 exact per-32 Q8_1 x Q8_0 INT8-WMMA dense prefill (block 0006, default on): aligned minimum,
+    // partial M/T tiles and a K that is a multiple of 64 but not 256 -- the shapes the model runs.
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 193, 257, 320, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 128, 128, 64,  {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 300, 500, 512, {1, 1}, {1, 1}));
+
+    // RDNA4 exact per-32 Q8_1 x IQ4_NL INT8-WMMA dense prefill (block 0006, default on): the 64-row
+    // tile (M < 128) with partial M/T, the aligned minimum, and the 128-row tile past the nsm*2
+    // workgroup threshold -- the shapes a real IQ4_NL model runs.
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_IQ4_NL, GGML_TYPE_F32, 48, 257, 320, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_IQ4_NL, GGML_TYPE_F32, 193, 257, 320, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_IQ4_NL, GGML_TYPE_F32, 128, 128, 64,  {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_IQ4_NL, GGML_TYPE_F32, 1024, 1024, 64, {1, 1}, {1, 1}));
+
+    // RDNA4 exact per-32 Q8_1 x Q5_0 INT8-WMMA dense prefill (block 0006, default on): the 64-row
+    // tile (M < 128) with partial M/T, the aligned minimum, and the 128-row tile past the nsm*2
+    // workgroup threshold -- the shapes a real Q5_0 model runs.  At the default min_t=128 the
+    // pre-existing Q5_0 eval cases never reach the dense kernels (their T is below the floor).
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q5_0, GGML_TYPE_F32, 48, 257, 320, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q5_0, GGML_TYPE_F32, 193, 257, 320, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q5_0, GGML_TYPE_F32, 128, 128, 64,  {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q5_0, GGML_TYPE_F32, 1024, 1024, 64, {1, 1}, {1, 1}));
+
+    // RDNA4 exact per-32 Q8_1 x IQ3_S INT8-WMMA dense prefill (block 0006, default on): the 64-row
+    // tile (M < 128) with partial M/T, the aligned minimum, and the 128-row tile past the nsm*2
+    // workgroup threshold -- the shapes a real IQ3_S model runs.  K is a multiple of 256 (a whole
+    // block_iq3_s super-block) here, unlike the 64-value IQ4_NL/Q5_0 cases above.
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_IQ3_S, GGML_TYPE_F32, 48, 257, 256, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_IQ3_S, GGML_TYPE_F32, 193, 257, 256, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_IQ3_S, GGML_TYPE_F32, 128, 128, 256, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_IQ3_S, GGML_TYPE_F32, 1024, 1024, 256, {1, 1}, {1, 1}));
 
     // few src1 rows (speculative verify): odd m, a single K block, long K, every tile width, broadcast batches
     for (int64_t n : {2, 3, 5, 8, 9, 13, 16}) {
@@ -14198,6 +14230,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F8_E4M3, GGML_TYPE_F32, 8, 2, false, 72, 16, 2304));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F8_E4M3, GGML_TYPE_F32, 4, 4, false, 72, 16, 2304, 80, false, false, 2));
+    // routed experts of Qwen4-35B-A3B (256 experts, 8 per token) with 512 tokens: gate / up 2048 -> 512 (per slot and with src1
+    // broadcast to the experts, as the model's), down 512 -> 2048; on RDNA4 the int8 routed-expert GEMM takes them (mmq-moe-kq.cu), with GGML_CUDA_MOE_KQ_F16=1 the f16 one (mmq-moe-kq-f16.cu)
+    for (ggml_type t : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
+        test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 256, 8, false,  512, 512, 2048));
+        test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 256, 8, true,   512, 512, 2048));
+        test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 256, 8, false, 2048, 512,  512));
+    }
 
 #if 0
     {
@@ -15867,6 +15906,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q6_K,   GGML_GLU_OP_SWIGLU_OAI,   150, 40960, 256, false, 1, 1, false, false, true, false, { 1, 1 }));
     test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q8_0,   GGML_GLU_OP_SWIGLU_CLAMP, 150,  6912, 256, false, 1, 1, false, false, true, false, { 2, 3 }));
     test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_IQ4_XS, GGML_GLU_OP_SWIGLU,       150, 40960, 512, false, 1, 1, false, false, true, false, { 1, 1 }));
+    test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_IQ4_NL, GGML_GLU_OP_SWIGLU,       150,   320, 256, false, 1, 1, false, false, true, false, { 1, 1 }));
+    test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q5_0,   GGML_GLU_OP_SWIGLU,       150,   320, 256, false, 1, 1, false, false, true, false, { 1, 1 }));
+    test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_IQ3_S,  GGML_GLU_OP_SWIGLU,       150,   320, 256, false, 1, 1, false, false, true, false, { 1, 1 }));
     test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_NVFP4,  GGML_GLU_OP_SWIGLU,       150,  6912, 256, false, 1, 1, false, false, true, true,  { 2, 3 }));
     // NVFP4 weight scale without gate/up: MMQ applies it in the write-back, the trailing bias add stays a separate node
     test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_NVFP4,  GGML_GLU_OP_SWIGLU,       150,  2560, 256, false, 1, 1, false, false, false, true, { 1, 1 }));
@@ -16173,6 +16215,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 // Test cases for performance evaluation: should be representative of real-world use cases
 static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     std::vector<std::unique_ptr<test_case>> test_cases;
+    // routed experts of a 2048-token ubatch of Qwen4-35B-A3B (256 experts, 8 per token): gate / up 2048 -> 512, down 512 -> 2048
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 256, 8, false, 512, 2048, 2048));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q5_K, GGML_TYPE_F32, 256, 8, false, 512, 2048, 2048));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q6_K, GGML_TYPE_F32, 256, 8, false, 2048, 2048, 512));
 
     test_cases.emplace_back(new test_timestep_embedding());
     test_cases.emplace_back(new test_timestep_embedding(GGML_TYPE_F32, {32769, 1, 1, 1}, 4096, 10000));
@@ -16962,6 +17008,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         test_cases.emplace_back(new test_l2_norm_batch(GGML_TYPE_F32, { n, 16, 16, 1 }, 4, 1e-12f, true));
     }
 
+
+    // routed experts of a 2048-token ubatch of Qwen4-35B-A3B as the model runs them (the f16 routed-expert GEMM with GGML_CUDA_MOE_KQ_F16=1): gate / up 2048 -> 512
+    // with src1 broadcast to the experts, down 512 -> 2048 per slot
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 256, 8, true,   512, 2048, 2048));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q5_K, GGML_TYPE_F32, 256, 8, true,   512, 2048, 2048));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q5_K, GGML_TYPE_F32, 256, 8, false, 2048, 2048,  512));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q6_K, GGML_TYPE_F32, 256, 8, false, 2048, 2048,  512));
 
     return test_cases;
 }
