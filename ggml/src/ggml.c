@@ -1823,6 +1823,7 @@ static struct ggml_object * ggml_new_object(struct ggml_context * ctx, enum ggml
     if (cur_end + size_needed + GGML_OBJECT_SIZE > ctx->mem_size) {
         GGML_LOG_WARN("%s: not enough space in the context's memory pool (needed %zu, available %zu)\n",
                 __func__, cur_end + size_needed + GGML_OBJECT_SIZE, ctx->mem_size);
+        GGML_LOG_WARN("%s: ctx %p: requested object type %d size %zu, mem_size = %zu, n_objects = %d, used = %zu\n",
                 __func__, (void *) ctx, (int) type, size, ctx->mem_size, ctx->n_objects, cur_end);
 #ifndef NDEBUG
         GGML_ABORT("not enough space in the context's memory pool");
@@ -2156,6 +2157,10 @@ struct ggml_tensor * ggml_dup_inplace(
         struct ggml_context * ctx,
         struct ggml_tensor  * a) {
     return ggml_dup_impl(ctx, a, true);
+}
+
+// ggml_all_gather
+
 struct ggml_tensor * ggml_all_gather(
         struct ggml_context * ctx,
         struct ggml_tensor  * a) {
@@ -5722,7 +5727,9 @@ enum ggml_prec ggml_flash_attn_ext_get_prec(
 // Frontend hint for the CUDA/HIP FA chooser (see ggml.h).  Process-wide; set once per context.
 static bool g_fa_tensor_parallel = false;
 
+void ggml_set_fa_tensor_parallel(bool enable) {
     g_fa_tensor_parallel = enable;
+}
 
 bool ggml_get_fa_tensor_parallel(void) {
     return g_fa_tensor_parallel;
