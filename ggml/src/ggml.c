@@ -6005,8 +6005,11 @@ struct ggml_tensor * ggml_kv_pool(
     GGML_ASSERT(use->type == GGML_TYPE_I32 && use->ne[0] >= inv->ne[0]);
     GGML_ASSERT(wids == NULL || wids->type == GGML_TYPE_I64 || wids->type == GGML_TYPE_I32);
 
-    GGML_ASSERT(mirror_k->type == mirror_v->type && pool_k->type == pool_v->type);
+    // K and V may have different cache types (the mixed K=q8_0 / V=q4_0|q5_1 pair); each operand's
+    // mirror and pool copy must agree, and the two operands share the cell grid.
     GGML_ASSERT(mirror_k->type == pool_k->type);
+    GGML_ASSERT(mirror_v->type == pool_v->type);
+    GGML_ASSERT(mirror_k->ne[1] == mirror_v->ne[1] && pool_k->ne[1] == pool_v->ne[1]);
     GGML_ASSERT(mirror_k->ne[0] == pool_k->ne[0]);
     GGML_ASSERT(mirror_v->ne[0] == pool_v->ne[0]);
     GGML_ASSERT(tbl->ne[0] > 0 && inv->ne[0] > 0);  // one table entry per block, one inverse entry per slot
