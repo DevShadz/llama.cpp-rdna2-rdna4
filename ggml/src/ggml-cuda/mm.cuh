@@ -48,11 +48,13 @@ struct ggml_cuda_mm_fusion_args_host {
 };
 struct ggml_cuda_mm_fusion_args_device {
     const void * x_bias = nullptr;
+    ggml_type x_bias_type = GGML_TYPE_F32;
     const void * gate = nullptr;
     const void * gate_bias = nullptr;
     const void * x_scale = nullptr;
     const void * gate_scale = nullptr;
     const void * dst_gate = nullptr;
+    ggml_type dst_gate_type = GGML_TYPE_F32;
     const void * conv_input = nullptr;
     const void * conv_states = nullptr;
     int conv_kernel_size = 0;
@@ -61,7 +63,8 @@ struct ggml_cuda_mm_fusion_args_device {
     float glu_limit = 0.0f;
     const void * shared_up = nullptr;
     const void * shared_gate = nullptr;
-    float * shared_dst = nullptr;
+    void * shared_dst = nullptr;
+    ggml_type shared_dst_type = GGML_TYPE_F32;
     uint32_t shared_stride_col_dst = 0;
     // fused MoE gate/up + GLU (mul_mat_vec_q_moe, 1 token): the GLU output's Q8_1 for the down projection (nullptr = off),
     // its counters and the Q8_1 blocks per expert slot (padded row / QK8_1)
@@ -86,6 +89,11 @@ struct ggml_cuda_mm_fusion_args_device {
     uint32_t red_ids_stride = 1;
     bool red_wscale_per_expert = false;
     int * red_cnt = nullptr;
+    // BF16 activation stream chain: the reduction destination type (BF16: round the down result to BF16,
+    // round each expert product to BF16, then either sum in F32 with one BF16 store (red_bf16_add_fused)
+    // or round after every add).
+    ggml_type red_dst_type = GGML_TYPE_F32;
+    bool      red_bf16_add_fused = true;
     // GGML_CUDA_MWR_EXACT=0: the fold's pre-r324 fma-contracted sum (the standalone kernels contract too, one knob)
     bool red_contract = false;
     // RDNA2, mul_mat_vec_q_moe: walk the K-blocks once with the rows of a block side by side instead of one
@@ -99,11 +107,14 @@ struct ggml_cuda_mm_fusion_args_device {
     const float * gb_a = nullptr;
     int gb_nrows = 0;
     // 1: the beta rows store sigmoid(v) (the merged ssm_beta_alpha fold, which writes the SIGMOID node's tensor)
+    int gb_beta_sig = 0;
+    // mmvq row concat GDN epilogue (ggml_cuda_mm_fusion_args_host::gdn_*): reads gb_dt / gb_a; -1: no such segment
     int gdn_gate_seg = -1;
     int gdn_beta_seg = -1;
     // dense row concat (ksplit, 1 token): rows >= cat_row[k] read cat_x[k] and write cat_dst[k], at row - cat_row[k]
     const void * cat_x[2] = { nullptr, nullptr };
-    float * cat_dst[2] = { nullptr, nullptr };
+    void * cat_dst[2] = { nullptr, nullptr };
+    ggml_type cat_dst_type[2] = { GGML_TYPE_F32, GGML_TYPE_F32 };
     uint32_t cat_row[2] = { 0, 0 };
     // mixed-type row concat (RDNA4, ggml_cuda_mmvq_cat2_ok): cat_x[cat2_k] has type cat2_type and row stride cat2_stride_row
     // (blocks); its row blocks run that type's kernel body (-1: every segment has the launch's type)
@@ -120,7 +131,6 @@ struct ggml_cuda_mm_fusion_args_device {
     int64_t sma_x_s1 = 0;
     int64_t sma_y_s1 = 0;
     int64_t sma_dst_s1 = 0;
-    ggml_type x_bias_type = GGML_TYPE_F32;
     // the segments' own column strides (floats); read by the RDNA4 verify-width row concat (Q6_K / Q8_0), whose segments
     // may have different row counts (GDN attn_qkv + attn_gate, wg | alpha | beta)
     uint32_t cat_stride_col_dst[2] = { 0, 0 };
