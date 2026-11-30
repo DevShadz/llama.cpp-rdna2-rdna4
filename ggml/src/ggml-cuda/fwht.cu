@@ -40,14 +40,18 @@ __global__ void fwht_cuda(const T * src, float * dst, const int64_t n_rows, cons
             const int64_t ib     = i_cont / QK8_1;
             const int     iqs    = i_cont % QK8_1;
 
-            amax = warp_reduce_max<QK8_1>(amax);
-            sum  = warp_reduce_sum<QK8_1>(sum);
+            const float xi = reg[i];
+            float amax = fabsf(xi);
 
+            amax = warp_reduce_max<QK8_1>(amax);
+
+            const float  d = amax / 127.0f;
             const int8_t q = amax == 0.0f ? 0 : roundf(xi / d);
+            const int sum = warp_reduce_sum<QK8_1, true>((int) q);
 
             y[ib].qs[iqs] = q;
             if (iqs == 0) {
-                y[ib].ds = make_half2(d, sum);
+                y[ib].ds = make_half2(d, d * sum);
             }
         }
     }
@@ -230,7 +234,7 @@ bool ggml_cuda_op_mul_mat_use_fwht(const struct ggml_tensor * op) {
            ggml_are_same_shape(b, op);
 }
 
-bool ggml_cuda_op_fwht(ggml_backend_cuda_context & ctx, const ggml_tensor * src, ggml_tensor * dst) {
+bool ggml_cuda_op_fwht(ggml_backend_cuda_context & ctx, const ggml_tensor * src, ggml_tensor * dst, void * q8_1) {
     GGML_ASSERT(ggml_are_same_shape(src, dst));
     if (!ggml_is_contiguous(src) || !ggml_is_contiguous(dst)) {
         return false;
@@ -241,9 +245,8 @@ bool ggml_cuda_op_fwht(ggml_backend_cuda_context & ctx, const ggml_tensor * src,
 
     switch (src->type) {
         case GGML_TYPE_F32:
-            return ggml_cuda_op_fwht_impl<float>(ctx, src, dst);
+            return ggml_cuda_op_fwht_impl<float>(ctx, src, dst, (block_q8_1 *) q8_1);
         case GGML_TYPE_F16:
-            return ggml_cuda_op_fwht_impl<half>(ctx, src, dst);
             return ggml_cuda_op_fwht_impl<half>(ctx, src, dst, (block_q8_1 *) q8_1);
         default:
             return false;

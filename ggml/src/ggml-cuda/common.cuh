@@ -1028,14 +1028,22 @@ static __device__ __forceinline__ void ggml_cuda_mad(float & acc, const half2 v,
 #if defined(GGML_USE_HIP) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__) || defined(__gfx1200__) || defined(__gfx1201__))
 #define V_DOT2_F32_BF16_AVAILABLE
+#endif // defined(GGML_USE_HIP) && RDNA3/RDNA3.5/RDNA4 targets
+
+// Two BF16 products plus an FP32 add per instruction on RDNA3+; scalar FP32 math otherwise
+// (compile-only fallback: the native-BF16 path is never instantiated without the instruction).
 static __device__ __forceinline__ void ggml_cuda_mad(float & acc, const nv_bfloat162 v, const nv_bfloat162 u) {
+#ifdef V_DOT2_F32_BF16_AVAILABLE
     asm volatile("v_dot2_f32_bf16 %0, %1, %2, %0" : "+v"(acc) : "v"(v), "v"(u));
 #else
     const float2 tmpv = make_float2(__bfloat162float(__low2bfloat16(v)), __bfloat162float(__high2bfloat16(v)));
     const float2 tmpu = make_float2(__bfloat162float(__low2bfloat16(u)), __bfloat162float(__high2bfloat16(u)));
     acc += tmpv.x * tmpu.x;
-    r = ((a >> 16) & 0xFFFF) | (b & 0xFFFF0000);
+    acc += tmpv.y * tmpu.y;
+#endif // V_DOT2_F32_BF16_AVAILABLE
 }
+
+
 
 static __device__ __forceinline__ void ggml_cuda_mad(half2 & acc, const half2 v, const half2 u) {
 #ifdef FAST_FP16_AVAILABLE
@@ -1519,7 +1527,13 @@ struct ggml_cuda_device_info {
 
     cuda_device_info devices[GGML_CUDA_MAX_DEVICES] = {};
 
+    // r410 (issue #415): the INVERSE of `devices[].physical_device` -- for each runtime (HIP/CUDA) device
+    // ORDINAL, the position of that device in `devices[]`, or -1 when this backend library does not serve it.
+    // The whole library indexes devices by TABLE POSITION (`ctx->device`, `devices[i]`, a buffer type's
     // `device`), while the runtime's own API (`cudaGetDevice`, `cudaSetDevice`, `cudaMemcpyPeerAsync`, ...)
+    // speaks ordinals.  A per-arch variant library filters this table (r401), so the two diverge.  Built once
+    // in `ggml_cuda_init()`; `ggml_cuda_get_device()` reads it.  With one library serving the whole visible
+    // set -- a plain source build -- every ordinal maps to itself.
     int physical_to_device[GGML_CUDA_MAX_DEVICES] = {};
 
     std::array<float, GGML_CUDA_MAX_DEVICES> default_tensor_split = {};
@@ -2845,6 +2859,7 @@ struct ggml_backend_cuda_context {
 int  ggml_cuda_get_physical_device(int device);
 
 bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst);
+
 
 
 
