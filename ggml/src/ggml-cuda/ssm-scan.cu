@@ -8,6 +8,7 @@ using namespace cub;
 #endif // USE_CUB
 
 #include "ssm-scan.cuh"
+#include "common-rdna-host.cuh"
 
 
 // Minimum number of tokens to use SSD (State Space Duality) matmul path instead of scan path.

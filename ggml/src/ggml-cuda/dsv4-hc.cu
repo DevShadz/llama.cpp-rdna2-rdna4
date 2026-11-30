@@ -1,4 +1,5 @@
 #include "common.cuh"
+#include "common-rdna-host.cuh"
 #include "dsv4-hc.cuh"
 
 
