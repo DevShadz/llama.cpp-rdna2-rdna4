@@ -59,21 +59,90 @@ static void ggml_cuda_flash_attn_ext_tile_switch_head_size(ggml_backend_cuda_con
     }
 }
 
+// ---------------------------------------------------------------------------------------------
 // The runtime K/V type select, in upstream 94a1e4b72's typed-instance form (D104).
+//
+// The delivery's r383 form switched on ggml_cuda_fattn_tile_type(K, V, cc) at run time and called the
+// ONE instantiation that type named; the typed form instantiates per (type_K, type_V) pair instead, so
 // the same host-side choice now selects a template argument.  That is why the launcher's need_f16_K /
 // the one function that says which type BOTH operands are converted to, so the instance it names is
 // always a DIAGONAL pair <type, type>.  (The instance set carries the whole 9x9 product -- the generator
+//
+// A pair with no compiled instance (a starved GGML_CUDA_FA_QUANTS) falls back to f16-f16 with the
+// launcher converting, exactly like the vec family.
+// ---------------------------------------------------------------------------------------------
+#define FATTN_TILE_CASE(TK)                                                                          \
+    if constexpr (GGML_CUDA_FA_##TK##_##TK) {                                                        \
+        if (tile_type == GGML_TYPE_##TK) {                                                           \
+            ggml_cuda_flash_attn_ext_tile_switch_head_size<GGML_TYPE_##TK, GGML_TYPE_##TK>(ctx, dst); \
+            return;                                                                                  \
+        }                                                                                            \
+    }
+
 void ggml_cuda_flash_attn_ext_tile(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * K = dst->src[1];
     const ggml_tensor * V = dst->src[2];
 
-    if constexpr (GGML_CUDA_FA_F16_F16) {
-        if (K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16) {
-            ggml_cuda_flash_attn_ext_tile_switch_head_size<GGML_TYPE_F16, GGML_TYPE_F16>(ctx, dst);
-            return;
+    // The one selection function shared with the launcher and the node's scratch sizing (TODO 71).
+    const ggml_type tile_type = ggml_cuda_fattn_tile_type_op(K, V, ggml_cuda_info().devices[ggml_cuda_get_device()].cc,
+                                                           ggml_flash_attn_ext_has_indexed_bias(dst));
+
+    // optional block 0101 -- MIXED K/V: a q8_0 K with a smaller quantized V (head 256 only, gated by
+    // ggml_cuda_fattn_tile_kv_mixed_ok in fattn-rdna.cuh) reads each operand through its OWN arm, so it takes
+    // the (type_K, type_V) PAIR instance.  That pair is only compiled when the build's GGML_CUDA_FA_QUANTS
+    // lists it, so a build without it must STAGE BOTH OPERANDS TO F16 and NOT fall through to the diagonal
+    // q8_0 instance: a diagonal instance read as q8_0 would dequantize a q4_0/q5_0/q5_1 V as q8_0 -- wrong
+    // numbers, not a slow path.  (Measured: without this guard the FA_EXT op matrix fails every
+    // type_K=q8_0,type_V=q5_1 row against the CPU reference.)
+    {
+        // The gate is the MIXED PAIR PREDICATE, never a comparison of the two selected types: `tile_type`
+        // above is F16 for every indexed-bias case (ggml_cuda_fattn_tile_type_op's override), so comparing the
+        // two would fire for a DIAGONAL q4_0/q4_0 case with a bias and dispatch the q8_0/q4_0 instance at it --
+        // measured: NaN at index 1 on FLASH_ATTN_EXT(hs=128,...,sinks=1,type_KV=q4_0) as soon as the pair was
+        // compiled.  ggml_cuda_fattn_tile_kv_mixed_ok requires a q8_0 K and 256-wide K and V, so a bias or a
+        // narrow head can never reach it.
+        const int tile_cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+        if (ggml_cuda_fattn_tile_kv_mixed_ok(K, V)) {
+            const ggml_type tile_type_V = ggml_cuda_fattn_tile_type_V(K, V, tile_cc);
+#define FATTN_TILE_MIXED_CASE(TV)                                                                        \
+            if constexpr (GGML_CUDA_FA_Q8_0_##TV) {                                                  \
+                if (tile_type_V == GGML_TYPE_##TV) {                                                 \
+                    ggml_cuda_flash_attn_ext_tile_switch_head_size<GGML_TYPE_Q8_0, GGML_TYPE_##TV>(  \
+                        ctx, dst);                                                                   \
+                    return;                                                                              \
+                }                                                                                         \
+            }
+            FATTN_TILE_MIXED_CASE(Q4_0)
+            FATTN_TILE_MIXED_CASE(Q5_1)
+#undef FATTN_TILE_MIXED_CASE
+            // An uncompiled mixed pair never reaches this point: `ggml_cuda_fattn_tile_kv_mixed_ok` requires the
+            // compiled instance and `ggml_cuda_flash_attn_ext_supported` refuses the op otherwise (`TODO` #421).
+            // The f16-staging fallback that used to live here is DELETED: it wrote past its staged arena and
+            // aborted with HSA_STATUS_ERROR_MEMORY_FAULT at head 256 on gfx1201 rather than producing a result.
+            GGML_ABORT("a mixed K/V pair reached the tile dispatcher without a compiled instance");
         }
     }
 
-    // Fallback: convert K and V to F16.
+    FATTN_TILE_CASE(F16)
+    FATTN_TILE_CASE(Q4_0)
+    FATTN_TILE_CASE(Q4_1)
+    FATTN_TILE_CASE(Q5_0)
+    FATTN_TILE_CASE(Q5_1)
+    FATTN_TILE_CASE(Q8_0)
+    FATTN_TILE_CASE(BF16)
+    FATTN_TILE_CASE(IQ4_NL)
+    FATTN_TILE_CASE(F8_E4M3)
+
+    if (tile_type != GGML_TYPE_F16) {
+        static bool warned = false;
+        if (!warned) {
+            GGML_LOG_WARN("%s: no FlashAttention tile kernel compiled for K/V type %s, converting K and V to f16 instead (slow). "
+                __func__, ggml_type_name(tile_type), ggml_type_name(tile_type), ggml_type_name(tile_type));
+            warned = true;
+        }
+    }
+
     ggml_cuda_flash_attn_ext_tile_switch_head_size<GGML_TYPE_F16, GGML_TYPE_F16>(ctx, dst);
 }
+
+#undef FATTN_TILE_CASE
