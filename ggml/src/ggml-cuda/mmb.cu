@@ -1508,7 +1508,7 @@ static void mmb_tiny_m_launch(const void * W, const float * Xf, const bool xh, f
 
 template <int BM, int BN, int WTM, int WTN, bool TWO>
 __global__ void __launch_bounds__(MMB_NT, 2)
-mmb_f32split_kernel(const float * __restrict__ W, const float * __restrict__ X, float * __restrict__ D, const int M, const int K, const int T) {
+mmb_f32split_kernel(const float * __restrict__ W, const void * __restrict__ X, float * __restrict__ D, const int M, const int K, const int T, const bool x_bf16) {
     constexpr int BKs = 32, LS = BKs + 8, WAVES_M = BM / WTM, TM = WTM / 16, TN = WTN / 16;
     __shared__ __align__(16) uint16_t Ah[BM * LS], Al[BM * LS], Bh[BN * LS], Bl[BN * LS];
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, wm = wave % WAVES_M, wn = wave / WAVES_M;
@@ -1528,7 +1528,17 @@ mmb_f32split_kernel(const float * __restrict__ W, const float * __restrict__ X, 
             *(uint2 *)(Ah + row * LS + c4) = make_uint2((uint32_t)h[0] | ((uint32_t)h[1] << 16), (uint32_t)h[2] | ((uint32_t)h[3] << 16));
             *(uint2 *)(Al + row * LS + c4) = make_uint2((uint32_t)l[0] | ((uint32_t)l[1] << 16), (uint32_t)l[2] | ((uint32_t)l[3] << 16)); }
         for (int idx = tid; idx < B_CH; idx += MMB_NT) { const int row = idx >> 3, c4 = (idx & 7) * 4; const int t = t0 + row;
-            float4 v = make_float4(0.f,0.f,0.f,0.f); if (t < T) v = *(const float4 *)(X + (size_t) t * K + k0 + c4);
+            float4 v = make_float4(0.f,0.f,0.f,0.f);
+            if (t < T) {
+                const int64_t off = (size_t) t * K + k0 + c4;
+                if (x_bf16) {
+                    const uint2 p = *(const uint2 *) ((const uint16_t *) X + off);
+                    v = make_float4(gm_bf2f((uint16_t) p.x), gm_bf2f((uint16_t) (p.x >> 16)),
+                                    gm_bf2f((uint16_t) p.y), gm_bf2f((uint16_t) (p.y >> 16)));
+                } else {
+                    v = *(const float4 *) ((const float *) X + off);
+                }
+            }
             uint16_t h[4], l[4]; mmb_split2(v.x,h[0],l[0]); mmb_split2(v.y,h[1],l[1]); mmb_split2(v.z,h[2],l[2]); mmb_split2(v.w,h[3],l[3]);
             *(uint2 *)(Bh + row * LS + c4) = make_uint2((uint32_t)h[0] | ((uint32_t)h[1] << 16), (uint32_t)h[2] | ((uint32_t)h[3] << 16));
             *(uint2 *)(Bl + row * LS + c4) = make_uint2((uint32_t)l[0] | ((uint32_t)l[1] << 16), (uint32_t)l[2] | ((uint32_t)l[3] << 16)); }
@@ -1912,6 +1922,7 @@ static mmb_routed_exact_census_t g_mmb_routed_exact_census[GGML_CUDA_MAX_DEVICES
 struct hc_gatemix_census_t {
     std::atomic<uint64_t> wtype[3]{}; // 0:iq4_nl, 1:q8_0, 2:bf16
     std::atomic<uint64_t> xn_bf16{0};
+    std::atomic<uint64_t> xn_bf16_live{0};
     std::atomic<uint64_t> xn_f32_2d{0};
     std::atomic<uint64_t> xn_f32_3d{0};
     std::atomic<uint64_t> i8_exact{0};
@@ -4353,6 +4364,55 @@ __global__ void mmb_q80_quant_act_kernel(
     }
 }
 
+// BF16-activation form of the exact MMQ D4 per-32 quantizer above: each BF16 value is widened
+// exactly to F32 (same as quantize_load4) and then uses the identical per-32 rule, so the Q8_1
+// values and scales match stock quantize_mmq_q8_1 for a BF16 src1.  8-byte aligned loads (4 x bf16).
+__launch_bounds__(256)
+__global__ void mmb_q80_quant_act_bf16_kernel(
+        const uint16_t * __restrict__ X, uint8_t * __restrict__ Y, float2 * __restrict__ S, int T, int K,
+        const int32_t * __restrict__ row_map = nullptr) {
+    const int tid = threadIdx.x;
+    const int r_loc = tid >> 4;
+    const int c_loc = tid & 15;
+    const int row = (int) blockIdx.y * 16 + r_loc;
+    const int kb64 = (int) blockIdx.x;
+    if (row >= T) return;
+
+    const uint16_t * xp = X + (size_t) row * K + (size_t) kb64 * 64 + c_loc * 4;
+    const uint2 p = *reinterpret_cast<const uint2 *>(xp);
+    const float x0 = __uint_as_float(((uint32_t) (uint16_t) (p.x)) << 16);
+    const float x1 = __uint_as_float(((uint32_t) (uint16_t) (p.x >> 16)) << 16);
+    const float x2 = __uint_as_float(((uint32_t) (uint16_t) (p.y)) << 16);
+    const float x3 = __uint_as_float(((uint32_t) (uint16_t) (p.y >> 16)) << 16);
+    float amax = fabsf(x0);
+    amax = fmaxf(amax, fabsf(x1));
+    amax = fmaxf(amax, fabsf(x2));
+    amax = fmaxf(amax, fabsf(x3));
+    amax = fmaxf(amax, __shfl_xor(amax, 4, 32));
+    amax = fmaxf(amax, __shfl_xor(amax, 2, 32));
+    amax = fmaxf(amax, __shfl_xor(amax, 1, 32));
+
+    const bool  ok    = (amax >= 127.0f * FLT_MIN);
+    const float d_inv = ok ? (127.0f / amax) : 0.0f;
+    const float d     = ok ? (1.0f / d_inv)  : 0.0f;
+    const int8_t q0 = (int8_t) roundf(x0 * d_inv);
+    const int8_t q1 = (int8_t) roundf(x1 * d_inv);
+    const int8_t q2 = (int8_t) roundf(x2 * d_inv);
+    const int8_t q3 = (int8_t) roundf(x3 * d_inv);
+
+    const uint32_t pq = ((uint32_t)(uint8_t) q0)
+                      | ((uint32_t)(uint8_t) q1 << 8)
+                      | ((uint32_t)(uint8_t) q2 << 16)
+                      | ((uint32_t)(uint8_t) q3 << 24);
+    const int row_out = row_map != nullptr ? row_map[row] : row;
+    *reinterpret_cast<uint32_t *>(Y + (size_t) row_out * K + (size_t) kb64 * 64 + c_loc * 4) = pq;
+
+    const float d_hi = __shfl_xor(d, 8, 32);
+    if (c_loc == 0) {
+        S[(size_t) kb64 * T + row_out] = make_float2(d, d_hi);
+    }
+}
+
 // Exact per-32 Q8_1 x Q8_0 RDNA4 INT8-WMMA dense GEMM (BM=128, BN=128, BK=64, LD=72, NT=256, J_MAJOR).
 // Split 128-W / 128-X wave-uniform loader (zero intra-wave divergence) reads native 68B block_q8_0 pairs
 // (17 u32s, 4B-aligned) directly into bank-conflict-free LD=72 LDS. J_MAJOR wmma(A, B) loads 16 weight
@@ -4744,11 +4804,12 @@ static __device__ __forceinline__ uint32_t gm_iq4nl_i4(const uint32_t q4, const 
 // Exact per-32 Q8_1 x {IQ4_NL, Q8_0} INT8-WMMA (RDNA4 gfx12 / RDNA3/3.5 gfx11 fragment shim) fused
 // hc_gate_mix kernel.  Eliminates the 7-bit BF16 quantization loss on IQ4_NL and Q8_0 weights by
 // computing exact integer per-32 dot products matching MMQ / mmb_q80_exact_gemm_kernel
-// (fmaf((float)ic * dA, dB, acc)) at 15 KiB LDS (WTYPE: 0=IQ4_NL, 1=Q8_0; direct live F32 xn).
-template <int HC, int WTYPE>
+// (fmaf((float)ic * dA, dB, acc)) at 15 KiB LDS (WTYPE: 0=IQ4_NL, 1=Q8_0; live F32 xn, or a
+// chain-exact BF16 stream in XN_BF16=true: gate rounded to BF16 before sigmoid, BF16 store).
+template <int HC, int WTYPE, bool XN_BF16 = false>
 __global__ void __launch_bounds__(MMB_NT, 2)
 hc_gate_mix_i8_kernel(const uint8_t * __restrict__ W, const uint8_t * __restrict__ LoQ,
-        const float2 * __restrict__ LoS, const float * __restrict__ XnF32,
+        const float2 * __restrict__ LoS, const float * __restrict__ XnF32, const uint16_t * __restrict__ Xn16,
         float * __restrict__ Out, uint16_t * __restrict__ OutH, const bool store_f32,
         const int E, const int K, const int T, const float scale, const float bias, const bool use_fma) {
 #if defined(RDNA4) || defined(RDNA3)
@@ -4898,28 +4959,47 @@ hc_gate_mix_i8_kernel(const uint8_t * __restrict__ W, const uint8_t * __restrict
 #pragma unroll
         for (int e = 0; e < 8; ++e) {
             const int ch = e0 + wm * 16 + MMB_I8_ACC_M(e, hi);
-            const float * xr = XnF32 + (size_t) t * ((size_t) HC * E) + ch;
-            float s = 0.0f;
+            if constexpr (XN_BF16) {
+                // BF16 stream chain (dsv4_hc_pre<bf16>): the gate matmul result was rounded to BF16
+                // before sigmoid, the stream values are BF16 widened exactly, and the non-FMA
+                // mul/add replay the unfused per-stream rounding.
+                const uint16_t * xr = Xn16 + (size_t) t * ((size_t) HC * E) + ch;
+                float s = 0.0f;
 #pragma unroll
-            for (int c = 0; c < HC; ++c) {
-                const float xv = xr[(size_t) c * E];
-                const float wv = gm_sigmoid(acc[c][e]);
-                if (use_fma) {
-                    s = fmaf(xv, wv, s);
-                } else {
+                for (int c = 0; c < HC; ++c) {
+                    const float g  = __uint_as_float(((uint32_t) mmb_f2bf(acc[c][e])) << 16);
+                    const float xv = gm_bf2f(xr[(size_t) c * E]);
+                    const float wv = gm_sigmoid(g);
                     const float term = gm_mul_rn(xv, wv);
                     s = (c == 0) ? term : gm_add_rn(s, term);
                 }
+                const float o = (bias == 0.f) ? gm_mul_rn(scale, s) : gm_add_rn(gm_mul_rn(scale, s), bias);
+                if (store_f32) Out[(size_t) t * E + ch] = o;
+                if (OutH) OutH[(size_t) t * E + ch] = mmb_f2bf(o);
+            } else {
+                const float * xr = XnF32 + (size_t) t * ((size_t) HC * E) + ch;
+                float s = 0.0f;
+#pragma unroll
+                for (int c = 0; c < HC; ++c) {
+                    const float xv = xr[(size_t) c * E];
+                    const float wv = gm_sigmoid(acc[c][e]);
+                    if (use_fma) {
+                        s = fmaf(xv, wv, s);
+                    } else {
+                        const float term = gm_mul_rn(xv, wv);
+                        s = (c == 0) ? term : gm_add_rn(s, term);
+                    }
+                }
+                const float o = use_fma
+                    ? ((bias == 0.f) ? gm_mul_rn(scale, s) : gm_add_rn(gm_mul_rn(scale, s), bias))
+                    : (scale * s + bias);
+                if (store_f32) Out[(size_t) t * E + ch] = o;
+                if (OutH) OutH[(size_t) t * E + ch] = mmb_f2bf(o);
             }
-            const float o = use_fma
-                ? ((bias == 0.f) ? gm_mul_rn(scale, s) : gm_add_rn(gm_mul_rn(scale, s), bias))
-                : (scale * s + bias);
-            if (store_f32) Out[(size_t) t * E + ch] = o;
-            if (OutH) OutH[(size_t) t * E + ch] = mmb_f2bf(o);
         }
     }
 #else
-    GGML_UNUSED(W); GGML_UNUSED(LoQ); GGML_UNUSED(LoS); GGML_UNUSED(XnF32);
+    GGML_UNUSED(W); GGML_UNUSED(LoQ); GGML_UNUSED(LoS); GGML_UNUSED(XnF32); GGML_UNUSED(Xn16);
     GGML_UNUSED(Out); GGML_UNUSED(OutH); GGML_UNUSED(store_f32);
     GGML_UNUSED(E); GGML_UNUSED(K); GGML_UNUSED(T); GGML_UNUSED(scale); GGML_UNUSED(bias); GGML_UNUSED(use_fma);
 #endif
@@ -7447,7 +7527,10 @@ static void mmb_routed_exact_glu_launch(const ggml_tensor * gw, cudaStream_t str
 // same dump.
 enum mmb_geom_id { MMB_GEOM_GFX11_SPLIT = 0, MMB_GEOM_R4_256x128 = 1 };
 
+struct mmb_arch_cfg {
     int  min_t          = 512;   // prefill-only: n_tokens >= this may use mmb
+    int  glu_thresh     = 32;    // expert rows >= this take the BN=128 routed-GLU tile
+    int  routed_thresh  = 32;    // expert rows >= this take the BN=128 routed tile
     int  tall_mode      = 2;     // 0 off, 1 narrow tall-M tile, 2 wide (iq4_nl HC down/inject)
     int  tiny_m         = 1;     // warp-per-token F32 kernel for M <= 8 (the hc *_inject pair)
     int  tiny_tt        = 1;     // tokens per warp in that kernel
@@ -7468,11 +7551,16 @@ enum mmb_geom_id { MMB_GEOM_GFX11_SPLIT = 0, MMB_GEOM_R4_256x128 = 1 };
     int  hc16           = 0, down16 = 0, gatemix = 1, blk16 = 0, res16 = 0;   // gatemix default ON (policy 2026-09-21; RDNA3_5-only at its call site)
     int  glu            = 1;     // fused routed gate+up+GLU
     int  bf16w          = 1;     // BF16 dense weights
+    int  bf16_dense     = 0;     // BF16 dense weights take MMB even where mmb_dense_flag() is off (see mmb_bf16_dense)
+    int  bf16_min_t     = 512;   // n_tokens >= this may take the BF16 dense tile (see mmb_bf16_min_t)
     int  tiny_m_bf16    = 0;     // the tiny-M warp-per-token kernel for BF16 weights with M <= 8 (see mmb_tiny_m_bf16_ok)
     int  small_tile     = 0;     // BF16 dense on the R4 path: smaller tiles when the 256x128 grid is small (see mmb_small_tile_grid)
     int  small_grid     = 64;    // ... the workgroup count a tile must reach to be taken
     int  routed         = 1;     // the routed MoE (MUL_MAT_ID) path + its fused GLU
     int  dense_geom     = MMB_GEOM_GFX11_SPLIT;  // see mmb_geom_id
+    int  big_q4k_only   = 0;     // 128x256 dense tile only for Q4_K weights (others take 128x128)
+};
+
 static mmb_arch_cfg mmb_arch_defaults(const int cc) {
     mmb_arch_cfg c;   // the gfx1151 / pre-S11 values for every field
     if (GGML_CUDA_CC_IS_RDNA4(cc)) {
@@ -7724,6 +7812,7 @@ static uint16_t * mmb_cache_insert(ggml_backend_cuda_context & ctx, const ggml_t
     // of the compute (`ggml_cuda_mmb_yield_caches`), so it never outlives the graph and the slab's wide band
     // may serve it (or, when the band is not armed, the pool, exactly as before).
     auto * buf = new ggml_cuda_pool_alloc<uint16_t>(ctx.pool(), n);
+    ctx.pool_stack_push(buf, (void *) buf->get(), mmb_buf_del, buf->actual_size, ggml_backend_cuda_context::POOL_STACK_MMB);
     cache.push_back({mmb_root(t), t->data, n, buf});
     return buf->get();
 }
@@ -8189,6 +8278,7 @@ uint16_t * ggml_cuda_mmb_slot_reserve(ggml_backend_cuda_context & ctx, int slot,
     if (e.buf && cap < n) { ctx.pool_stack_kill(e.buf); e.buf = nullptr; }
     if (!e.buf) {
         e.buf = new ggml_cuda_pool_alloc<uint16_t>(ctx.pool(), n);
+        ctx.pool_stack_push(e.buf, (void *) e.buf->get(), mmb_buf_del, e.buf->actual_size, ggml_backend_cuda_context::POOL_STACK_MMB);
         cap = n;
     }
     e.root = mmb_root(t); e.data = t->data; e.n = n;
@@ -8323,7 +8413,9 @@ bool ggml_cuda_mmb_supported_mm(const ggml_tensor * src0, const ggml_tensor * sr
     if (mmb_q50_i8_supported_mm(src0, src1, dst, device, capturing)) return true;
     if (mmb_iq3s_i8_supported_mm(src0, src1, dst, device, capturing)) return true;
     if (mmb_kquant_i8_supported_mm(src0, src1, dst, device, capturing)) return true;
-    if (src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) return false;
+    if ((src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_BF16) ||
+        (dst->type  != GGML_TYPE_F32 && dst->type  != GGML_TYPE_BF16)) return false;
+    const bool bf16_io = src1->type == GGML_TYPE_BF16 || dst->type == GGML_TYPE_BF16;
     if (src0->ne[2] != 1 || src0->ne[3] != 1) return false;
     if (!ggml_is_contiguous(src0) || !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst)) return false;
     const int64_t K = src0->ne[0], M = src0->ne[1];
@@ -8332,7 +8424,7 @@ bool ggml_cuda_mmb_supported_mm(const ggml_tensor * src0, const ggml_tensor * sr
     // The quantized types go through the generic dense tile GEMM, which on RDNA4 is a per-type
     // decision (see mmb_dense_type_ok / the S10 note); the HC tall-M tile is model-specific and
     // keeps its path.
-    const bool quant   = mmb_wtype_ok_glu(src0->type) && (mmb_dense_type_ok(src0->type) || mmb_tall_shape(src0->type, K, M, T_sel));
+    const bool quant   = mmb_wtype_ok_glu(src0->type) && (mmb_dense_type_ok(src0->type) || mmb_tall_shape(src0->type, K, M, T_sel) || bf16_io);
     const bool bf16w   = src0->type == GGML_TYPE_BF16 && mmb_bf16w() && (mmb_dense_flag() || mmb_bf16_dense());
     const bool f32cand = src0->type == GGML_TYPE_F32;
     if (!quant && !bf16w && !f32cand) return false;
@@ -8353,6 +8445,15 @@ bool ggml_cuda_mmb_supported_mm(const ggml_tensor * src0, const ggml_tensor * sr
     const bool f32w = f32cand && (mmb_tiny_m_f32_ok(K, M) ||
                        (mmb_f32split() && (mmb_f32split_mode() >= 2 || (M >= mmb_f32split_min_m() && K >= mmb_f32split_min_k()))));
     if (f32cand && !f32w) return false;   // this F32 shape is better on rocBLAS -- no fusion stand-down either
+    // BF16 activation/result support: the generic quantized dense tile (and the GLU path below)
+    // reads a BF16 activation directly, and the F32-weight tiny-M / f32-split tiles read a BF16
+    // activation (exact widened to F32) into an F32 result.  Other F32/BF16-weight paths keep their
+    // F32 streams (the wrapper converts).
+    if (bf16_io && !quant) {
+        const bool f32_bf16_src1 = src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_BF16 && dst->type == GGML_TYPE_F32;
+        if (!f32_bf16_src1) return false;
+        if (src1->data != nullptr && ((uintptr_t) src1->data & 7u) != 0u) return false;   // 4 x bf16 loads
+    }
     if ((f32cand ? K % 32 : K % 64) != 0 || src1->ne[0] != K || dst->ne[0] != M) return false;
     if ((src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K || src0->type == GGML_TYPE_Q6_K || src0->type == GGML_TYPE_Q3_K || src0->type == GGML_TYPE_IQ4_XS || src0->type == GGML_TYPE_IQ3_S || src0->type == GGML_TYPE_IQ3_XXS || src0->type == GGML_TYPE_IQ2_S || src0->type == GGML_TYPE_IQ2_XS || src0->type == GGML_TYPE_IQ2_XXS) && K % 256 != 0) return false;   // whole 256-value super-blocks
     // BF16 dense weights where mmb_bf16_dense() routes them have their own floor (mmb_bf16_min_t); every
@@ -8509,13 +8610,35 @@ void ggml_cuda_mul_mat_mmb(ggml_backend_cuda_context & ctx, const ggml_tensor * 
             // chain: the mark is on the fully-rooted producer output.
             const ggml_tensor * x_root = src1;
             while (x_root->view_src) x_root = x_root->view_src;
-            const uint16_t * Xh = ggml_cuda_mmb_is_bf16_only(x_root) ? ggml_cuda_mmb_cache_lookup(x_root) : nullptr;
+            const uint16_t * Xh = src1->type == GGML_TYPE_BF16 ? (const uint16_t *) src1->data
+                                : ggml_cuda_mmb_is_bf16_only(x_root) ? ggml_cuda_mmb_cache_lookup(x_root) : nullptr;
             const float * Xf = Xh ? (const float *) Xh : (const float *) src1->data;
             mmb_tiny_m_launch<false>(src0->data, Xf, Xh != nullptr, (float *) dst->data, M, K, T, mmb_tiny_m_f32_tt(), stream);
             return;
         }
         static const bool two = [] { const char * e = getenv("LLAMA_MMB_F32SPLIT"); return e && atoi(e) >= 2; }();
         // On RDNA3/4 HIP, multiProcessorCount (nsm) reports WGPs (2 CUs each), so nsm*2 is the CU count (e.g. 32 WGPs = 64 CUs on R9700).
+        const int nsm   = ggml_cuda_info().devices[ctx.device].nsm;
+        const int gx128 = (M + 127) / 128;
+        const int gy128 = (T + 127) / 128;
+        const int wg128 = gx128 * gy128;
+        const bool x_bf16 = src1->type == GGML_TYPE_BF16;
+        if (wg128 < nsm) {
+            // Small M*T (e.g. Qwen4-35B router M=256, T=512: 128x128 gives only 8 WGs on 64 CUs):
+            // 64x32 tile (4x2 waves, TM=1, TN=1) launches 4x16 = 64 WGs, saturating all CUs with identical F32 math.
+            dim3 grid((M + 63) / 64, (T + 31) / 32);
+            if (two) mmb_f32split_kernel<64, 32, 16, 16, true ><<<grid, MMB_NT, 0, stream>>>((const float *) src0->data, (const void *) src1->data, (float *) dst->data, M, K, T, x_bf16);
+            else     mmb_f32split_kernel<64, 32, 16, 16, false><<<grid, MMB_NT, 0, stream>>>((const float *) src0->data, (const void *) src1->data, (float *) dst->data, M, K, T, x_bf16);
+        } else if (wg128 < nsm * 2) {
+            // Medium M*T (e.g. M=256, T=2048: 128x128 gives 32 WGs on 64 CUs): 64x64 gives 128 WGs.
+            dim3 grid((M + 63) / 64, (T + 63) / 64);
+            if (two) mmb_f32split_kernel<64, 64, 16, 32, true ><<<grid, MMB_NT, 0, stream>>>((const float *) src0->data, (const void *) src1->data, (float *) dst->data, M, K, T, x_bf16);
+            else     mmb_f32split_kernel<64, 64, 16, 32, false><<<grid, MMB_NT, 0, stream>>>((const float *) src0->data, (const void *) src1->data, (float *) dst->data, M, K, T, x_bf16);
+        } else {
+            dim3 grid(gx128, gy128);
+            if (two) mmb_f32split_kernel<128, 128, 32, 64, true ><<<grid, MMB_NT, 0, stream>>>((const float *) src0->data, (const void *) src1->data, (float *) dst->data, M, K, T, x_bf16);
+            else     mmb_f32split_kernel<128, 128, 32, 64, false><<<grid, MMB_NT, 0, stream>>>((const float *) src0->data, (const void *) src1->data, (float *) dst->data, M, K, T, x_bf16);
+        }
         CUDA_CHECK(cudaGetLastError()); return;
     }
     if (src0->type == GGML_TYPE_BF16 && mmb_tiny_m_bf16_ok(K, M) && (!mmb_bf16_dense() || mmb_bf16_legacy())) {
@@ -8533,8 +8656,10 @@ void ggml_cuda_mul_mat_mmb(ggml_backend_cuda_context & ctx, const ggml_tensor * 
         mmb_tiny_m_launch<true>(src0->data, Xf, Xh != nullptr, (float *) dst->data, M, K, T, mmb_tiny_m_f32_tt(), stream);
         return;
     }
-    const uint16_t * xhp = mmb_bf16_activation(ctx, src1, (size_t) T * K, stream, src0->type == GGML_TYPE_BF16 && mmb_bf16_dense());
-    const uint8_t * W = (const uint8_t *) src0->data; float * D = (float *) dst->data;
+    const uint16_t * xhp = src1->type == GGML_TYPE_BF16 ? (const uint16_t *) src1->data
+        : mmb_bf16_activation(ctx, src1, (size_t) T * K, stream, src0->type == GGML_TYPE_BF16 && mmb_bf16_dense());
+    const uint8_t * W = (const uint8_t *) src0->data;
+    float * D = dst->type == GGML_TYPE_F32 ? (float *) dst->data : nullptr;
     // The tall tile is a 384-row panel, so an M below this wastes most of it.  The model emits an M=4
     // (HC inject) GEMM that otherwise takes the tall tile for 4 of 384 rows; the reference routes it
     // outside the tall path and is faster for it.  Default 16 keeps every real tall-M shape (M=320
@@ -8542,8 +8667,10 @@ void ggml_cuda_mul_mat_mmb(ggml_backend_cuda_context & ctx, const ggml_tensor * 
     static const int tall_min_m = []() { const char * e = getenv("GGML_CUDA_MMB_TALL_MIN_M"); return e ? atoi(e) : 16; }();
     if (mmb_tall() && src0->type == GGML_TYPE_IQ4_NL && M <= 384 && M >= tall_min_m && K >= 4096 && T >= 2048) {   // tall-M tile: HC down|inject [10240 -> 324], activations read once
         static const int wide = mmb_tall_mode() >= 2;
-        if (wide) { dim3 grid(1, (T + 63) / 64); mmb_dense_kernel<384, 64, 96, 32, 0><<<grid, MMB_NT, 0, stream>>>(W, xhp, D, (uint16_t *) nullptr, true, M, K, T); }
-        else      { dim3 grid(1, (T + 31) / 32); mmb_dense_kernel<384, 32, 96, 16, 0><<<grid, MMB_NT, 0, stream>>>(W, xhp, D, (uint16_t *) nullptr, true, M, K, T); }
+        const bool tall_f32 = dst->type == GGML_TYPE_F32;
+        uint16_t * Dht = tall_f32 ? nullptr : (uint16_t *) dst->data;
+        if (wide) { dim3 grid(1, (T + 63) / 64); mmb_dense_kernel<384, 64, 96, 32, 0><<<grid, MMB_NT, 0, stream>>>(W, xhp, D, Dht, tall_f32, M, K, T); }
+        else      { dim3 grid(1, (T + 31) / 32); mmb_dense_kernel<384, 32, 96, 16, 0><<<grid, MMB_NT, 0, stream>>>(W, xhp, D, Dht, tall_f32, M, K, T); }
         CUDA_CHECK(cudaGetLastError());
         static unsigned hits = 0; if (mmb_dbg() && hits++ < 2) fprintf(stderr, "MMB_TALL%s dense M=%d K=%d T=%d\n", wide ? "(wide 384x64)" : "(384x32)", M, K, T);
         return;
@@ -8557,9 +8684,10 @@ void ggml_cuda_mul_mat_mmb(ggml_backend_cuda_context & ctx, const ggml_tensor * 
     // consumer reads that BF16 copy instead of round-tripping the F32 tensor.  The mark alone is
     // enough to allocate the slot; mmb_hc16() keeps the historical "always allocate" behaviour
     // for A/B (with an F32 store left in place because the mark is what suppresses it).
-    uint16_t * Dh = ((mmb_hc16() || ggml_cuda_mmb_is_bf16_only(dst)) && K == 320 && M == 10240) ? ggml_cuda_mmb_slot_reserve(ctx, 1, dst, (size_t) T * M) : nullptr;
-    bool store_f32 = !(Dh && ggml_cuda_mmb_is_bf16_only(dst));
-    if (ggml_cuda_mmb_blk16() && !Dh && ggml_cuda_mmb_is_bf16_only(dst) && (M & 7) == 0) {
+    uint16_t * Dh = dst->type == GGML_TYPE_BF16 ? (uint16_t *) dst->data
+        : ((mmb_hc16() || ggml_cuda_mmb_is_bf16_only(dst)) && K == 320 && M == 10240) ? ggml_cuda_mmb_slot_reserve(ctx, 1, dst, (size_t) T * M) : nullptr;
+    bool store_f32 = dst->type == GGML_TYPE_F32 && !(Dh && ggml_cuda_mmb_is_bf16_only(dst));
+    if (dst->type == GGML_TYPE_F32 && ggml_cuda_mmb_blk16() && !Dh && ggml_cuda_mmb_is_bf16_only(dst) && (M & 7) == 0) {
         Dh = (uint16_t *) dst->data; store_f32 = false;
         static unsigned h = 0; if (mmb_dbg() && h++ < 2) fprintf(stderr, "MMB_BLK16 dense BF16 in place: M=%d K=%d T=%d\n", M, K, T);
     }
@@ -8736,12 +8864,22 @@ static size_t mmb_hc_gatemix_walign(const int wtype) {
     }
 }
 
+// BF16-activation-stream admission for hc_gate_mix (qwen4exp: gate MUL_MAT -> DSV4_HC_PRE).
+// On by default on the exact INT8-WMMA IQ4_NL/Q8_0 path; LLAMA_HC_GATEMIX_BF16=0 restores the
+// unfused BF16 gate MUL_MAT + dsv4_hc_pre chain for A/B.  F32 behavior is unaffected.
+static bool hc_gatemix_bf16_enabled() {
+    static const bool v = [] { const char * e = getenv("LLAMA_HC_GATEMIX_BF16"); return e == nullptr || atoi(e) != 0; }();
+    return v;
+}
+
 bool ggml_cuda_hc_gate_mix(ggml_backend_cuda_context & ctx, const ggml_tensor * w, const ggml_tensor * lo, const ggml_tensor * xn, ggml_tensor * dst,
         const int hc, const float scale, const float bias, const bool use_fma) {
     static const int gdbg = [] { const char * e = getenv("LLAMA_HC_GATEMIX_DEBUG"); return e ? atoi(e) : 0; }();
     const int mode = mmb_gatemix_mode_for_device(ctx.device);
-    if (mode <= 0 || hc != 4 || lo->type != GGML_TYPE_F32 || !ggml_is_contiguous(lo) || !ggml_is_contiguous(dst) || !ggml_is_contiguous(w)) {
-        if (gdbg) fprintf(stderr, "HC_GATEMIX reject head: mode=%d hc=%d w=%s(%s) lotype=%s\n", mode, hc, w->name, ggml_type_name(w->type), ggml_type_name(lo->type));
+    const bool dst_bf16 = dst->type == GGML_TYPE_BF16;
+    const bool lo_ok = (lo->type == GGML_TYPE_F32 && !dst_bf16) || (lo->type == GGML_TYPE_BF16 && dst_bf16);
+    if (mode <= 0 || hc != 4 || !lo_ok || !ggml_is_contiguous(lo) || !ggml_is_contiguous(dst) || !ggml_is_contiguous(w)) {
+        if (gdbg) fprintf(stderr, "HC_GATEMIX reject head: mode=%d hc=%d w=%s(%s) lotype=%s dsttype=%s\n", mode, hc, w->name, ggml_type_name(w->type), ggml_type_name(lo->type), ggml_type_name(dst->type));
         return false;
     }
     const int K = (int) w->ne[0], M = (int) w->ne[1], E = (int) dst->ne[0]; const int T = (int) ggml_nrows(dst);
@@ -8760,6 +8898,7 @@ bool ggml_cuda_hc_gate_mix(ggml_backend_cuda_context & ctx, const ggml_tensor * 
     while (xn_root->view_src != nullptr) xn_root = xn_root->view_src;
     const bool xn_bf16_only = ggml_cuda_mmb_is_bf16_only(xn_root);
     const bool xn_f32_live  = !xn_bf16_only && xn->type == GGML_TYPE_F32 && ggml_is_contiguous(xn);
+    const bool xn_bf16_live = dst_bf16 && xn->type == GGML_TYPE_BF16 && ggml_is_contiguous(xn);
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
     const bool is_rdna4 = GGML_CUDA_CC_IS_RDNA4(cc);
     const bool is_rdna3 = GGML_CUDA_CC_IS_RDNA3(cc);
@@ -8777,7 +8916,16 @@ bool ggml_cuda_hc_gate_mix(ggml_backend_cuda_context & ctx, const ggml_tensor * 
     const bool gen_opt_in = (mode >= 2);
     const bool rdna4_exact = !gen_opt_in && is_rdna4 && !ctx.capturing && wtype <= 1 && xn_f32_live;
     const bool rdna3_exact = !gen_opt_in && gfx11_general_default && is_rdna3 && !ctx.capturing && wtype <= 1 && xn_f32_live;
-    const bool gen_ok = gen_opt_in || rdna4_exact || rdna3_exact;
+    // BF16 stream: exact INT8-WMMA gate path only (IQ4_NL/Q8_0), chain-exact to the unfused BF16
+    // MUL_MAT + dsv4_hc_pre chain.  BF16 hc-gate weights (wtype 2) keep their existing fallback.
+    const bool bf16_exact = dst_bf16 && hc_gatemix_bf16_enabled() && !ctx.capturing && (is_rdna4 || is_rdna3) &&
+                            wtype <= 1 && xn_bf16_live && ((uintptr_t) lo->data & 7u) == 0u;
+    if (dst_bf16 && !bf16_exact) {
+        if (gdbg) fprintf(stderr, "HC_GATEMIX reject bf16: w=%s wtype=%d lo=%s xn=%s sw=%d\n",
+                w->name, wtype, ggml_type_name(lo->type), ggml_type_name(xn->type), (int) hc_gatemix_bf16_enabled());
+        return false;
+    }
+    const bool gen_ok = gen_opt_in || rdna4_exact || rdna3_exact || bf16_exact;
     if (!gen_ok && (wtype != 0 || is_rdna3)) {
         if (gdbg) fprintf(stderr, "HC_GATEMIX reject wtype: w=%s wtype=%d (%s) gen_ok=%d\n", w->name, wtype, ggml_type_name(w->type), (int) gen_ok);
         return false;
@@ -8786,18 +8934,21 @@ bool ggml_cuda_hc_gate_mix(ggml_backend_cuda_context & ctx, const ggml_tensor * 
     // Generalized path: prefer live F32 xn over an incidental MMB cache entry (avoiding BF16 gate
     // truncation in XN_BF16=true), falling back to BF16 cache for bf16_only (HC16).
     const uint16_t * xn16 = nullptr;
-    if (!gen_ok) {
-        xn16 = ggml_cuda_mmb_cache_lookup(xn);
-    } else if (!xn_f32_live) {
-        xn16 = ggml_cuda_mmb_cache_lookup(xn);
-        if (xn16 == nullptr && xn_root != xn && xn_bf16_only) {
-            xn16 = ggml_cuda_mmb_cache_lookup(xn_root);
+    const uint16_t * xn16_live = bf16_exact ? (const uint16_t *) xn->data : nullptr;
+    if (!bf16_exact) {
+        if (!gen_ok) {
+            xn16 = ggml_cuda_mmb_cache_lookup(xn);
+        } else if (!xn_f32_live) {
+            xn16 = ggml_cuda_mmb_cache_lookup(xn);
+            if (xn16 == nullptr && xn_root != xn && xn_bf16_only) {
+                xn16 = ggml_cuda_mmb_cache_lookup(xn_root);
+            }
         }
-    }
-    if (xn16 == nullptr && (!gen_ok || !xn_f32_live)) {
-        if (gdbg) fprintf(stderr, "HC_GATEMIX reject xn: w=%s gen_ok=%d bf16_only=%d type=%s (%s)\n",
-                w->name, (int) gen_ok, (int) xn_bf16_only, ggml_type_name(xn->type), xn->name);
-        return false;
+        if (xn16 == nullptr && (!gen_ok || !xn_f32_live)) {
+            if (gdbg) fprintf(stderr, "HC_GATEMIX reject xn: w=%s gen_ok=%d bf16_only=%d type=%s (%s)\n",
+                    w->name, (int) gen_ok, (int) xn_bf16_only, ggml_type_name(xn->type), xn->name);
+            return false;
+        }
     }
     // Lower the prefill floor to 256 only on RDNA4, where the exact INT8 path (IQ4_NL/Q8_0) is
     // bit-identical to the dense chain; gfx11 keeps mmb_min_t() so its BF16 kernel never replaces
@@ -8812,13 +8963,14 @@ bool ggml_cuda_hc_gate_mix(ggml_backend_cuda_context & ctx, const ggml_tensor * 
     if (gdbg) {
         static unsigned hits = 0;
         if (hits++ < 4) fprintf(stderr, "HC_GATEMIX FIRED xn=%s(%s) w=%s(%s) path=%s K=%d M=%d E=%d T=%d\n",
-                xn->name, xn16 ? "bf16" : (xn_2d ? "f32_2d" : "f32_3d"), w->name, ggml_type_name(w->type),
+                xn->name, bf16_exact ? "bf16_stream" : (xn16 ? "bf16" : (xn_2d ? "f32_2d" : "f32_3d")), w->name, ggml_type_name(w->type),
                 use_i8 ? "i8_exact" : "bf16", K, M, E, T);
     }
     if (ctx.device >= 0 && ctx.device < GGML_CUDA_MAX_DEVICES) {
         auto & cg = g_hc_gatemix_census[ctx.device];
         cg.wtype[wtype].fetch_add(1, std::memory_order_relaxed);
-        if (xn16 != nullptr) cg.xn_bf16.fetch_add(1, std::memory_order_relaxed);
+        if (bf16_exact)      cg.xn_bf16_live.fetch_add(1, std::memory_order_relaxed);
+        else if (xn16 != nullptr) cg.xn_bf16.fetch_add(1, std::memory_order_relaxed);
         else if (xn_2d)      cg.xn_f32_2d.fetch_add(1, std::memory_order_relaxed);
         else                 cg.xn_f32_3d.fetch_add(1, std::memory_order_relaxed);
         if (use_i8)          cg.i8_exact.fetch_add(1, std::memory_order_relaxed);
@@ -8828,7 +8980,10 @@ bool ggml_cuda_hc_gate_mix(ggml_backend_cuda_context & ctx, const ggml_tensor * 
     cudaStream_t stream = ctx.stream();
     uint16_t * outh = nullptr;
     bool store_f32 = true;
-    if (!gen_ok) {
+    if (dst_bf16) {
+        outh = (uint16_t *) dst->data;
+        store_f32 = false;
+    } else if (!gen_ok) {
         // Legacy IQ4_NL + xn16 path: always reserve MMB slot 3.
         outh = ggml_cuda_mmb_slot_reserve(ctx, 3, dst, (size_t) T * E);
         store_f32 = !(outh && ggml_cuda_mmb_is_bf16_only(dst));
@@ -8845,7 +9000,7 @@ bool ggml_cuda_hc_gate_mix(ggml_backend_cuda_context & ctx, const ggml_tensor * 
             outh = (uint16_t *) ctx.bf16_src1_cache_put(dst, (size_t) T * E);
         }
     }
-    const float * xnf32 = xn16 ? nullptr : (const float *) xn->data;
+    const float * xnf32 = (xn16 || bf16_exact) ? nullptr : (const float *) xn->data;
     dim3 grid(E / 32, (T + 63) / 64);
     if (use_i8) {
         const size_t x_bytes = (size_t) T * (size_t) K;
@@ -8854,15 +9009,25 @@ bool ggml_cuda_hc_gate_mix(ggml_backend_cuda_context & ctx, const ggml_tensor * 
         ggml_cuda_pool_alloc<uint8_t> lo_q_buf(ctx.pool(), total_bytes);
         uint8_t * lo_q = lo_q_buf.get();
         float2  * lo_s = reinterpret_cast<float2 *>(lo_q + scale_off);
-        mmb_q80_quant_act_kernel<<<dim3(K >> 6, (T + 15) >> 4), 256, 0, stream>>>((const float *) lo->data, lo_q, lo_s, T, K);
-        if (wtype == 0) {
-            hc_gate_mix_i8_kernel<4, 0><<<grid, MMB_NT, 0, stream>>>((const uint8_t *) w->data, lo_q, lo_s, xnf32, (float *) dst->data, outh, store_f32, E, K, T, scale, bias, eff_fma);
+        if (bf16_exact) {
+            mmb_q80_quant_act_bf16_kernel<<<dim3(K >> 6, (T + 15) >> 4), 256, 0, stream>>>((const uint16_t *) lo->data, lo_q, lo_s, T, K);
+            if (wtype == 0) {
+                hc_gate_mix_i8_kernel<4, 0, true><<<grid, MMB_NT, 0, stream>>>((const uint8_t *) w->data, lo_q, lo_s, nullptr, xn16_live, (float *) dst->data, outh, store_f32, E, K, T, scale, bias, eff_fma);
+            } else {
+                hc_gate_mix_i8_kernel<4, 1, true><<<grid, MMB_NT, 0, stream>>>((const uint8_t *) w->data, lo_q, lo_s, nullptr, xn16_live, (float *) dst->data, outh, store_f32, E, K, T, scale, bias, eff_fma);
+            }
         } else {
-            hc_gate_mix_i8_kernel<4, 1><<<grid, MMB_NT, 0, stream>>>((const uint8_t *) w->data, lo_q, lo_s, xnf32, (float *) dst->data, outh, store_f32, E, K, T, scale, bias, eff_fma);
+            mmb_q80_quant_act_kernel<<<dim3(K >> 6, (T + 15) >> 4), 256, 0, stream>>>((const float *) lo->data, lo_q, lo_s, T, K);
+            if (wtype == 0) {
+                hc_gate_mix_i8_kernel<4, 0, false><<<grid, MMB_NT, 0, stream>>>((const uint8_t *) w->data, lo_q, lo_s, xnf32, nullptr, (float *) dst->data, outh, store_f32, E, K, T, scale, bias, eff_fma);
+            } else {
+                hc_gate_mix_i8_kernel<4, 1, false><<<grid, MMB_NT, 0, stream>>>((const uint8_t *) w->data, lo_q, lo_s, xnf32, nullptr, (float *) dst->data, outh, store_f32, E, K, T, scale, bias, eff_fma);
+            }
         }
         CUDA_CHECK(cudaGetLastError());
         return true;
     }
+    if (dst_bf16) return false;
     const uint16_t * lo16 = mmb_bf16_activation(ctx, lo, (size_t) T * K, stream, /*producer_ok=*/gen_ok);
 #define LAUNCH_GM(WT, XB) \
     hc_gate_mix_kernel<4, WT, XB><<<grid, MMB_NT, 0, stream>>>((const uint8_t *) w->data, lo16, xn16, xnf32, (float *) dst->data, outh, store_f32, E, K, T, scale, bias, eff_fma)
@@ -9593,16 +9758,17 @@ void ggml_cuda_mmb_fp8_log_census(int device) {
         uint64_t wt[3];
         for (int i = 0; i < 3; ++i) wt[i] = cg.wtype[i].exchange(0, std::memory_order_relaxed);
         const uint64_t xb  = cg.xn_bf16.exchange(0, std::memory_order_relaxed);
+        const uint64_t xbl = cg.xn_bf16_live.exchange(0, std::memory_order_relaxed);
         const uint64_t xf2 = cg.xn_f32_2d.exchange(0, std::memory_order_relaxed);
         const uint64_t xf3 = cg.xn_f32_3d.exchange(0, std::memory_order_relaxed);
         const uint64_t i8e = cg.i8_exact.exchange(0, std::memory_order_relaxed);
         const uint64_t tot = wt[0] + wt[1] + wt[2];
         if (tot > 0) {
             GGML_LOG_INFO(
-                "hc_gate_mix: dev=%d mode=%d calls=%llu (bf16_xn=%llu, f32_xn_2d=%llu, f32_xn_3d=%llu, i8_exact=%llu) "
+                "hc_gate_mix: dev=%d mode=%d calls=%llu (bf16_xn=%llu, bf16_stream=%llu, f32_xn_2d=%llu, f32_xn_3d=%llu, i8_exact=%llu) "
                 "wtype=(iq4_nl=%llu, q8_0=%llu, bf16=%llu)\n",
                 device, mmb_gatemix_mode_for_device(device),
-                (unsigned long long) tot, (unsigned long long) xb, (unsigned long long) xf2, (unsigned long long) xf3,
+                (unsigned long long) tot, (unsigned long long) xb, (unsigned long long) xbl, (unsigned long long) xf2, (unsigned long long) xf3,
                 (unsigned long long) i8e, (unsigned long long) wt[0], (unsigned long long) wt[1], (unsigned long long) wt[2]);
         }
     }
