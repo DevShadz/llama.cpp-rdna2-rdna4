@@ -6,3 +6,12 @@
 #pragma once
 
 #include "common.cuh"
+
+template <typename T>
+static __device__ __forceinline__ T ggml_cuda_nt_load(const T * p) {
+    if constexpr (std::is_same<T, float>::value) {
+        return GGML_CUDA_NT_LOAD(p);
+    } else {
+        return *p;
+    }
+}
