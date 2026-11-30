@@ -160,11 +160,44 @@ static inline bool ggml_cuda_hc_post_rms_debug() {
 }
 
 // Upstream a38695013 moved the weight scale onto the matmul (ggml_mul_mat_ext; ggml_get_src_scale() is
-// src[2+i] for MUL_MAT and src[3+i] for MUL_MAT_ID).  The delivery's fused arms (mmvq/mmq/mvf/MMB gate+up,
-// the +bias and +MUL folds) do not thread it into their kernels, so a SCALED matmul is not fused here: the
-// plain matmul chain plus ggml_cuda_op_mul_mat_scale computes it exactly (it is a post-multiply of the output
-// row).  Every validated model here is unscaled, so this costs the delivery nothing; threading the scale into
-// the fused kernels is the fast path, TODO #405.
+// src[2+i] for MUL_MAT and src[3+i] for MUL_MAT_ID).  A fused arm that elides the matmul node elides the node
+// that would have applied it (ggml_cuda_op_mul_mat_scale runs as that node's own forward pass), so a SCALED
+// matmul may only enter an arm whose kernel applies the scale itself -- the matmul launchers (r415's plain
+// fold) or a gate+up pair arm that threads it (r491, TODO #405).  Everything else declines: the plain chain
+// plus the scale pass computes it exactly (it is a post-multiply of the output row).
 static inline bool ggml_cuda_mm_scaled(const struct ggml_tensor * t) {
     return t != nullptr && (t->op == GGML_OP_MUL_MAT || t->op == GGML_OP_MUL_MAT_ID) && ggml_get_src_scale(t, 0) != nullptr;
+}
+
+// Whether a matmul's weight scale is in a form the fused epilogues can APPLY (TODO #405), i.e. whether a gate+up
+// pair arm may thread it instead of declining.  True when there is nothing to apply.  The forms:
+//   * dense MUL_MAT: per-tensor (a scalar) only.  The fused epilogues index the scale with the routed ids and
+//     fall back to element 0 for a dense matmul, so a dense PER-CHANNEL scale (ggml_mul_mat_ext allows a vector
+//     of a->ne[1]) has no index they can use -- e.g. gemma-4-26B-A4B QAT's per-expert router scale [n_expert],
+//     which stays on the plain chain + scale pass;
+//   * routed MUL_MAT_ID: per-tensor, or per-expert (one contiguous F32 value per expert of src0).  A
+//     per-channel x per-expert scale is not threaded (mul_mat_scale_id can apply one; no kernel epilogue does);
+//   * and only for the weight types whose fused kernel HAS the epilogue.  That is NVFP4 in mmvq (the fused MMVQ
+//     gate kernel multiplies the reduced row, per-tensor or per-expert).  NOT F8_E4M3: the delivery's fused MMVF
+//     arms admit F32/F16/BF16 only (mmvf.cu's epilogue has the F8 form, the delivery's matcher does not reach it),
+//     and NOT the MMQ gate arms (the routed `has_gate` kernel applies no scale, and the dense interleaved form is
+//     not instantiated here) -- those pairs keep the class decline.
+// src[3+i] (the INPUT scale) is not part of this: no backend applies it (the CPU reference applies src[2+i]
+// only), so both the fused and the plain chain ignore it.
+static inline bool ggml_cuda_mm_scale_foldable(const struct ggml_tensor * t) {
+    const struct ggml_tensor * s = ggml_get_src_scale(t, 0);
+    if (s == nullptr) {
+        return true;
+    }
+    if (s->type != GGML_TYPE_F32 || !ggml_is_contiguous(s)) {
+        return false;
+    }
+    if (t->src[0]->type != GGML_TYPE_NVFP4) {
+        return false;
+    }
+    if (ggml_is_scalar(s)) {
+        return true;
+    }
+    return t->op == GGML_OP_MUL_MAT_ID && s->ne[0] == t->src[0]->ne[2] &&
+           s->ne[1] == 1 && s->ne[2] == 1 && s->ne[3] == 1;
 }
