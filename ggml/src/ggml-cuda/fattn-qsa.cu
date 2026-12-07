@@ -42,6 +42,7 @@ static constexpr __device__ int ggml_cuda_fattn_qsa_get_nthreads_device() {
     return QSA_MAX_HEADS*WARP_SIZE;
 }
 
+template<int D, ggml_type type_K, ggml_type type_V, bool use_logit_softcap> // D == head size
 __launch_bounds__(ggml_cuda_fattn_qsa_get_nthreads_device(), 1)
 static __global__ void flash_attn_qsa(
         const char * Q_ptr,
@@ -52,8 +53,11 @@ static __global__ void flash_attn_qsa(
         const char * mask_ptr,
         const int  * cell_vis_ptr,
         const int  * q_vis_ptr,
+        const int  * q_vis_col_ptr,
         const int    nb_cv1,
+        const int    nb_cv2,
         const int    nb_qv1,
+        const int    nb_qc1,
         float      * dst_ptr,
         float      * parts_ptr,
         float2     * meta_ptr,
@@ -130,8 +134,14 @@ static __global__ void flash_attn_qsa(
     // the per-cell visibility: derived from the compact keys when they are present (cell_vis is
     // the cell's compaction key, -1 for an empty or foreign cell; q_vis is the query's key), else
     // gathered from the mask.  Same values, and the same fp16 constants the mask holds.
-    const int * cell_vis = cell_vis_ptr != nullptr ? cell_vis_ptr + sequence*nb_cv1 : nullptr;
-    const int   q_vis_r  = q_vis_ptr    != nullptr ? q_vis_ptr[col + sequence*nb_qv1] : 0;
+    // cell_vis is [n_kv, n_col, n_stream] and n_col is the number of DISTINCT SEQUENCES of the
+    // ubatch: a unified cache (`--kv-unified`) puts every sequence of the batch in ONE stream, so
+    // the cells of a token's own sequence are only expressible per SEQUENCE, not per stream.  The
+    // token's column is q_vis_col (null when the batch has one sequence, i.e. the common case).
+    const int * cell_vis_s = cell_vis_ptr != nullptr ? cell_vis_ptr + sequence*nb_cv2 : nullptr;
+    const int   q_vis_r    = q_vis_ptr    != nullptr ? q_vis_ptr[col + sequence*nb_qv1] : 0;
+    const int   q_col      = q_vis_col_ptr != nullptr ? q_vis_col_ptr[col + sequence*nb_qc1] : 0;
+    const int * cell_vis   = cell_vis_s != nullptr ? cell_vis_s + q_col*nb_cv1 : nullptr;
 
     // the K/V position of a selected cell: the pool slot when a page table is in play, else the cell
     auto qsa_kv_pos = [&](int sel) -> int {
@@ -166,12 +176,15 @@ static __global__ void flash_attn_qsa(
     // smem holds F16 for F16 and every quantized input (the load dequantizes
     // them); BF16 keeps its native type.  Every supported type therefore lands
     // in one of these two arms, and the score/VKQ arithmetic below is shared.
-    using kv2_t = std::conditional_t<type_KV == GGML_TYPE_BF16, nv_bfloat162, half2>;
+    using kv2_t = std::conditional_t<type_K == GGML_TYPE_BF16 && type_V == GGML_TYPE_BF16, nv_bfloat162, half2>;
 
     // The quantized types whose rows are dequantized to F16 on load.
-    constexpr bool kv_dequant_f16 = type_KV == GGML_TYPE_Q8_0 || type_KV == GGML_TYPE_Q4_0 ||
-                                    type_KV == GGML_TYPE_Q4_1 || type_KV == GGML_TYPE_Q5_0 ||
-                                    type_KV == GGML_TYPE_Q5_1 || type_KV == GGML_TYPE_IQ4_NL;
+    constexpr bool k_dequant_f16 = type_K == GGML_TYPE_Q8_0 || type_K == GGML_TYPE_Q4_0 ||
+                                   type_K == GGML_TYPE_Q4_1 || type_K == GGML_TYPE_Q5_0 ||
+                                   type_K == GGML_TYPE_Q5_1 || type_K == GGML_TYPE_IQ4_NL;
+    constexpr bool v_dequant_f16 = type_V == GGML_TYPE_Q8_0 || type_V == GGML_TYPE_Q4_0 ||
+                                   type_V == GGML_TYPE_Q4_1 || type_V == GGML_TYPE_Q5_0 ||
+                                   type_V == GGML_TYPE_Q5_1 || type_V == GGML_TYPE_IQ4_NL;
     __shared__ kv2_t K_smem[WARP_SIZE][D/2 + 1];
     __shared__ kv2_t V_smem[WARP_SIZE][D/2 + 1];
     __shared__ half  M_smem[WARP_SIZE];  // per-cell mask, staged with K
@@ -186,7 +199,7 @@ static __global__ void flash_attn_qsa(
     static_assert(nchunks_KQ == 4*NSTEPS_Q, "D/2 must be divisible by 4*NTHREADS_KQ");
     const int lane_in_group = tid & (NTHREADS_KQ - 1);            // 0..7
 
-    if constexpr (type_KV != GGML_TYPE_BF16) {
+    if constexpr (!(type_K == GGML_TYPE_BF16 && type_V == GGML_TYPE_BF16)) {
         // Q replicated per lane, strided to match the smem K layout:
         //   lane p holds Q half2 at (p + 8*k) + 32*j for j in 0..3, k in 0..3
         half2 Q_h2[nchunks_KQ];
@@ -216,7 +229,7 @@ static __global__ void flash_attn_qsa(
             // F16 here, once per tile; F16 is copied as is.
             {
                 const int flat = threadIdx.y*WARP_SIZE + tid;
-                if constexpr (type_KV == GGML_TYPE_Q8_0) {
+                if constexpr (type_K == GGML_TYPE_Q8_0 && type_V == GGML_TYPE_Q8_0) {
                     // one thread per (cell, 32-element block): D/32 blocks per
                     // cell, each block {half d, int8 qs[32]} dequantized to
                     // 16 half2s of F16 in the smem row.
@@ -237,13 +250,36 @@ static __global__ void flash_attn_qsa(
                             V_smem[cell][blk*16 + j] = vh;
                         }
                     }
-                } else if constexpr (kv_dequant_f16) {
+                } else if constexpr (type_K == GGML_TYPE_Q8_0 && v_dequant_f16) {
+                    // Asymmetric quantized KV (e.g. K=Q8_0, V=Q4_0 / Q5_1): K preserves high precision
+                    // for Q*K^T softmax scores while V uses a smaller 4/5-bit cache for linear PV averaging.
+                    constexpr dequantize_V_t dequantize_v = get_dequantize_V<type_V, half, 4>();
+                    const int nblk = tile_len*(D/32);
+                    for (int i = flat; i < nblk; i += blockDim.x*blockDim.y) {
+                        const int cell = i / (D/32);
+                        const int blk  = i % (D/32);
+                        const int cell_g = qsa_kv_pos(tile0 + cell);
+                        const block_q8_0 * Kb = (const block_q8_0 *) (K + (int64_t) cell_g*nb11);
+                        const void       * Vb = V + (int64_t) cell_g*nb21;
+                        const float dk = __half2float(Kb[blk].d);
+#pragma unroll
+                        for (int j = 0; j < 16; ++j) {
+                            K_smem[cell][blk*16 + j] = __floats2half2_rn(dk*Kb[blk].qs[2*j], dk*Kb[blk].qs[2*j+1]);
+                        }
+#pragma unroll
+                        for (int j = 0; j < 8; ++j) {
+                            const int64_t e = blk*32 + 4*j;
+                            dequantize_v(Vb, &V_smem[cell][blk*16 + 2*j], e);
+                        }
+                    }
+                } else if constexpr (k_dequant_f16 && v_dequant_f16) {
                     // q4_0/q4_1/q5_0/q5_1/iq4_nl: one thread per (cell, 32-element block),
                     // the block dequantized to F16 in 4-element (2 half2) steps via
                     // the shared dequantize_V_* helpers - the same ones the vec FA
                     // kernel and the lightning indexer stage through, whose multiply
                     // is done in F16 (the block scale is broadcast as a half2).
-                    constexpr dequantize_V_t dequantize_kv = get_dequantize_V<type_KV, half, 4>();
+                    constexpr dequantize_V_t dequantize_k = get_dequantize_V<type_K, half, 4>();
+                    constexpr dequantize_V_t dequantize_v = get_dequantize_V<type_V, half, 4>();
                     const int nblk = tile_len*(D/32);
                     for (int i = flat; i < nblk; i += blockDim.x*blockDim.y) {
                         const int cell = i / (D/32);
@@ -254,8 +290,8 @@ static __global__ void flash_attn_qsa(
 #pragma unroll
                         for (int j = 0; j < 8; ++j) {
                             const int64_t e = blk*32 + 4*j; // element index within the row
-                            dequantize_kv(Kb, &K_smem[cell][blk*16 + 2*j], e);
-                            dequantize_kv(Vb, &V_smem[cell][blk*16 + 2*j], e);
+                            dequantize_k(Kb, &K_smem[cell][blk*16 + 2*j], e);
+                            dequantize_v(Vb, &V_smem[cell][blk*16 + 2*j], e);
                         }
                     }
                 } else {
@@ -512,7 +548,7 @@ static __global__ void flash_attn_qsa(
 #endif // FLASH_ATTN_AVAILABLE
 }
 
-template <int D, ggml_type type_KV>
+template <int D, ggml_type type_K, ggml_type type_V>
 static void ggml_cuda_flash_attn_qsa_case(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const bool identity) {
     const ggml_tensor * Q   = dst->src[0];
     const ggml_tensor * K   = dst->src[1];
@@ -521,6 +557,8 @@ static void ggml_cuda_flash_attn_qsa_case(ggml_backend_cuda_context & ctx, ggml_
     const ggml_tensor * mask = dst->src[4];
     const ggml_tensor * cell_vis = dst->src[5];
     const ggml_tensor * q_vis    = dst->src[6];
+    // the per-sequence cell column of this token (null when the batch holds one sequence)
+    const ggml_tensor * q_vis_col = dst->src[10];
     // wip/kv-residency (TODO #118) B-A: the K/V position list when the KV is a compact page pool
     const ggml_tensor * kvidx    = dst->src[9];
 
@@ -565,6 +603,8 @@ static void ggml_cuda_flash_attn_qsa_case(ggml_backend_cuda_context & ctx, ggml_
     ggml_cuda_pool_alloc<float2> meta(pool);
     float * dst_data = (float *) dst->data;
     if (n_slices > 1) {
+        parts.alloc((size_t) n_slices * ggml_nelements(dst));
+        meta.alloc((size_t) n_slices * ggml_nrows(dst));
         dst_data = parts.ptr;
     }
 
@@ -606,7 +646,7 @@ static void ggml_cuda_flash_attn_qsa_case(ggml_backend_cuda_context & ctx, ggml_
         const ggml_cuda_kernel_launch_params launch_params(blocks_num, block_dim, 0, main_stream);
         if (logit_softcap == 0.0f) {
             constexpr bool use_logit_softcap = false;
-            ggml_cuda_kernel_launch(flash_attn_qsa<D, type_KV, use_logit_softcap>, launch_params,
+            ggml_cuda_kernel_launch(flash_attn_qsa<D, type_K, type_V, use_logit_softcap>, launch_params,
                 (const char *) Q->data,
                 (const char *) K->data,
                 (const char *) V->data,
@@ -615,8 +655,11 @@ static void ggml_cuda_flash_attn_qsa_case(ggml_backend_cuda_context & ctx, ggml_
                 mask != nullptr ? (const char *) mask->data : nullptr,
                 cell_vis != nullptr ? (const int *) cell_vis->data : nullptr,
                 q_vis    != nullptr ? (const int *) q_vis->data    : nullptr,
+                q_vis_col != nullptr ? (const int *) q_vis_col->data : nullptr,
                 cell_vis != nullptr ? (int) (cell_vis->nb[1]/sizeof(int)) : 0,
+                cell_vis != nullptr ? (int) (cell_vis->nb[2]/sizeof(int)) : 0,
                 q_vis    != nullptr ? (int) (q_vis->nb[1]/sizeof(int))    : 0,
+                q_vis_col != nullptr ? (int) (q_vis_col->nb[1]/sizeof(int)) : 0,
                 (float *) dst->data,
                 dst_data, meta.ptr, n_slices, n_slice_cells,
                 scale, logit_softcap, identity, head_base,
@@ -629,7 +672,7 @@ static void ggml_cuda_flash_attn_qsa_case(ggml_backend_cuda_context & ctx, ggml_
                 idx->ne[0], idx->ne[1], idx->ne[3], idx->nb[1], idx->nb[3]);
         } else {
             constexpr bool use_logit_softcap = true;
-            ggml_cuda_kernel_launch(flash_attn_qsa<D, type_KV, use_logit_softcap>, launch_params,
+            ggml_cuda_kernel_launch(flash_attn_qsa<D, type_K, type_V, use_logit_softcap>, launch_params,
                 (const char *) Q->data,
                 (const char *) K->data,
                 (const char *) V->data,
@@ -638,8 +681,11 @@ static void ggml_cuda_flash_attn_qsa_case(ggml_backend_cuda_context & ctx, ggml_
                 mask != nullptr ? (const char *) mask->data : nullptr,
                 cell_vis != nullptr ? (const int *) cell_vis->data : nullptr,
                 q_vis    != nullptr ? (const int *) q_vis->data    : nullptr,
+                q_vis_col != nullptr ? (const int *) q_vis_col->data : nullptr,
                 cell_vis != nullptr ? (int) (cell_vis->nb[1]/sizeof(int)) : 0,
+                cell_vis != nullptr ? (int) (cell_vis->nb[2]/sizeof(int)) : 0,
                 q_vis    != nullptr ? (int) (q_vis->nb[1]/sizeof(int))    : 0,
+                q_vis_col != nullptr ? (int) (q_vis_col->nb[1]/sizeof(int)) : 0,
                 (float *) dst->data,
                 dst_data, meta.ptr, n_slices, n_slice_cells,
                 scale, logit_softcap, identity, head_base,
@@ -656,6 +702,7 @@ static void ggml_cuda_flash_attn_qsa_case(ggml_backend_cuda_context & ctx, ggml_
     if (n_slices > 1) {
         const dim3 block_dim_combine(D, 1, 1);
         const dim3 blocks_num_combine(Q->ne[1], Q->ne[2], Q->ne[3]);
+        const size_t nbytes_shared_combine = n_slices*sizeof(float2);
         const ggml_cuda_kernel_launch_params launch_params_combine(blocks_num_combine, block_dim_combine, nbytes_shared_combine, main_stream);
         ggml_cuda_kernel_launch(flash_attn_combine_results<D>, launch_params_combine,
             parts.ptr, meta.ptr, (float *) dst->data, n_slices, (block_q8_1 *) nullptr, (float *) nullptr);
@@ -668,13 +715,13 @@ static void ggml_cuda_flash_attn_qsa_case(ggml_backend_cuda_context & ctx, ggml_
 // src/models/qwen4exp.cpp (which decides whether the graph builds this op at all -
 // an unsupported qsa op is not split across the tensor-parallel devices, so the
 // two lists drifting apart aborts in the meta splitter).
-template <ggml_type type_KV>
+template <ggml_type type_K, ggml_type type_V>
 static void ggml_cuda_flash_attn_qsa_dispatch(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
         const bool identity, const int D) {
     switch (D) {
-        case 64:  ggml_cuda_flash_attn_qsa_case< 64, type_KV>(ctx, dst, identity); break;
-        case 128: ggml_cuda_flash_attn_qsa_case<128, type_KV>(ctx, dst, identity); break;
-        case 256: ggml_cuda_flash_attn_qsa_case<256, type_KV>(ctx, dst, identity); break;
+        case 64:  ggml_cuda_flash_attn_qsa_case< 64, type_K, type_V>(ctx, dst, identity); break;
+        case 128: ggml_cuda_flash_attn_qsa_case<128, type_K, type_V>(ctx, dst, identity); break;
+        case 256: ggml_cuda_flash_attn_qsa_case<256, type_K, type_V>(ctx, dst, identity); break;
         default: GGML_ABORT("unsupported head size");
     }
 }
@@ -715,22 +762,26 @@ void ggml_cuda_flash_attn_qsa(ggml_backend_cuda_context & ctx, ggml_tensor * dst
 
     const int D = (int) Q->ne[0];
 
-    // K and V share the cache type (mixed K/V is a rejected configuration, and the
-    // kernel is templated on a single type_KV).
-    GGML_ASSERT(K->type == V->type);
-
     static const bool identity = getenv("GGML_CUDA_QSA_IDENTITY") != nullptr;
 
-    switch (K->type) {
-        case GGML_TYPE_F16:  ggml_cuda_flash_attn_qsa_dispatch<GGML_TYPE_F16 >(ctx, dst, identity, D); break;
-        case GGML_TYPE_BF16: ggml_cuda_flash_attn_qsa_dispatch<GGML_TYPE_BF16>(ctx, dst, identity, D); break;
-        case GGML_TYPE_Q8_0: ggml_cuda_flash_attn_qsa_dispatch<GGML_TYPE_Q8_0>(ctx, dst, identity, D); break;
-        case GGML_TYPE_Q4_0: ggml_cuda_flash_attn_qsa_dispatch<GGML_TYPE_Q4_0>(ctx, dst, identity, D); break;
-        case GGML_TYPE_Q4_1: ggml_cuda_flash_attn_qsa_dispatch<GGML_TYPE_Q4_1>(ctx, dst, identity, D); break;
-        case GGML_TYPE_Q5_0: ggml_cuda_flash_attn_qsa_dispatch<GGML_TYPE_Q5_0>(ctx, dst, identity, D); break;
-        case GGML_TYPE_Q5_1: ggml_cuda_flash_attn_qsa_dispatch<GGML_TYPE_Q5_1>(ctx, dst, identity, D); break;
-        case GGML_TYPE_IQ4_NL: ggml_cuda_flash_attn_qsa_dispatch<GGML_TYPE_IQ4_NL>(ctx, dst, identity, D); break;
-        default: GGML_ABORT("unsupported K/V type");
+    if (K->type == V->type) {
+        switch (K->type) {
+            case GGML_TYPE_F16:    ggml_cuda_flash_attn_qsa_dispatch<GGML_TYPE_F16,    GGML_TYPE_F16   >(ctx, dst, identity, D); break;
+            case GGML_TYPE_BF16:   ggml_cuda_flash_attn_qsa_dispatch<GGML_TYPE_BF16,   GGML_TYPE_BF16  >(ctx, dst, identity, D); break;
+            case GGML_TYPE_Q8_0:   ggml_cuda_flash_attn_qsa_dispatch<GGML_TYPE_Q8_0,   GGML_TYPE_Q8_0  >(ctx, dst, identity, D); break;
+            case GGML_TYPE_Q4_0:   ggml_cuda_flash_attn_qsa_dispatch<GGML_TYPE_Q4_0,   GGML_TYPE_Q4_0  >(ctx, dst, identity, D); break;
+            case GGML_TYPE_Q4_1:   ggml_cuda_flash_attn_qsa_dispatch<GGML_TYPE_Q4_1,   GGML_TYPE_Q4_1  >(ctx, dst, identity, D); break;
+            case GGML_TYPE_Q5_0:   ggml_cuda_flash_attn_qsa_dispatch<GGML_TYPE_Q5_0,   GGML_TYPE_Q5_0  >(ctx, dst, identity, D); break;
+            case GGML_TYPE_Q5_1:   ggml_cuda_flash_attn_qsa_dispatch<GGML_TYPE_Q5_1,   GGML_TYPE_Q5_1  >(ctx, dst, identity, D); break;
+            case GGML_TYPE_IQ4_NL: ggml_cuda_flash_attn_qsa_dispatch<GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_NL>(ctx, dst, identity, D); break;
+            default: GGML_ABORT("unsupported K/V type");
+        }
+    } else if (K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q4_0) {
+        ggml_cuda_flash_attn_qsa_dispatch<GGML_TYPE_Q8_0, GGML_TYPE_Q4_0>(ctx, dst, identity, D);
+    } else if (K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q5_1) {
+        ggml_cuda_flash_attn_qsa_dispatch<GGML_TYPE_Q8_0, GGML_TYPE_Q5_1>(ctx, dst, identity, D);
+    } else {
+        GGML_ABORT("unsupported mixed K/V type pair");
     }
 }
 
@@ -756,6 +807,13 @@ static bool ggml_cuda_flash_attn_qsa_kv_type_supported(ggml_type type) {
     }
 }
 
+static bool ggml_cuda_flash_attn_qsa_kv_pair_supported(ggml_type type_k, ggml_type type_v) {
+    if (type_k == type_v) {
+        return ggml_cuda_flash_attn_qsa_kv_type_supported(type_k);
+    }
+    return type_k == GGML_TYPE_Q8_0 && (type_v == GGML_TYPE_Q4_0 || type_v == GGML_TYPE_Q5_1);
+}
+
 bool ggml_cuda_flash_attn_qsa_supported(int device, const ggml_tensor * dst) {
     GGML_ASSERT(dst->op == GGML_OP_FLASH_ATTN_QSA);
 
@@ -773,7 +831,7 @@ bool ggml_cuda_flash_attn_qsa_supported(int device, const ggml_tensor * dst) {
         return ggml_cuda_flash_attn_qsa3_supported(device, dst);
     }
 
-    const bool kv_ok = K->type == V->type && ggml_cuda_flash_attn_qsa_kv_type_supported(K->type);
+    const bool kv_ok = ggml_cuda_flash_attn_qsa_kv_pair_supported(K->type, V->type);
 
     return Q->type == GGML_TYPE_F32 && idx->type == GGML_TYPE_I32 && kv_ok &&
         (Q->ne[0] == 64 || Q->ne[0] == 128 || Q->ne[0] == 256);
