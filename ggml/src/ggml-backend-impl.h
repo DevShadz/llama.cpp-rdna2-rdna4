@@ -450,6 +450,7 @@ extern "C" {
                                    const struct ggml_tensor * weight_cpy, void * slot, size_t size);
     };
 
+
     struct ggml_backend {
         ggml_guid_t guid;
         struct ggml_backend_i iface;
@@ -708,7 +709,6 @@ extern "C" {
         // declined in the cache, and was refused as if the device had no arena at all.  APPENDED at the very
         // end for the positional-initializer reason above; zero-initialized = no arena tier.
         size_t (*gtt_store_arena_min)(ggml_backend_dev_t dev);
-
         // (optional) issue #439: does a weight PLACED ON THIS DEVICE come out of the device's OWN memory pool
         // -- memory the CPU cannot allocate from, and that the platform's system-RAM figure (`MemAvailable`,
         // Windows' available physical memory) therefore does NOT describe?  True for a discrete device's VRAM
@@ -722,7 +722,14 @@ extern "C" {
         // APPENDED at the very end for the positional-initializer reason above; zero-initialized = "no answer",
         // which the accessor below reads as the SHARED pool, i.e. exactly the pre-#439 arithmetic.
         bool (*mem_pool_separate)(ggml_backend_dev_t dev);
+
+        // block 0019 (two-lane-prefill): milliseconds between two event records (a first, b second),
+        // only used by GGML_SCHED_PAIR_DEBUG diagnostics.  APPENDED at the very end for the positional-
+        // initializer reason above; zero-initialized for backends that do not answer (the elapsed-time debug
+        // output is then simply skipped).
+        bool    (*event_elapsed_time)(ggml_backend_dev_t dev_a, ggml_backend_dev_t dev_b, ggml_backend_event_t a, ggml_backend_event_t b, double * ms);
     };
+
 
     struct ggml_backend_device {
         struct ggml_backend_device_i iface;

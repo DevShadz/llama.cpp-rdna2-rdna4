@@ -493,6 +493,9 @@ extern "C" {
                           // input: an M-RoPE model's text positions are degenerate, so the much smaller
                           // derived mask serves every batch.  A 2-D batch that arrives anyway forces one
                           // mid-run re-reserve instead (see llama_context::decode).
+        bool two_lane_prefill; // run consecutive prefill ubatches on two backend schedulers with interleaved
+                               // splits (--two-lane-prefill / -tlp).  DEFAULT false (off); when requested on a
+                               // layout that cannot pair the arm gate logs a WARN and stays single-lane.
 
         // [EXPERIMENTAL]
         // backend sampler chain configuration (make sure the caller keeps the sampler chains alive)
@@ -683,6 +686,8 @@ extern "C" {
     LLAMA_API uint32_t llama_n_ubatch   (const struct llama_context * ctx);
     LLAMA_API uint32_t llama_n_seq_max  (const struct llama_context * ctx);
     LLAMA_API uint32_t llama_n_rs_seq   (const struct llama_context * ctx);
+    // halo-hybrid: number of prefill lanes the context resolved (1, or 2 with --two-lane-prefill / -tlp on an eligible layout)
+    LLAMA_API uint32_t llama_n_prefill_lanes(const struct llama_context * ctx);
 
     LLAMA_API const struct llama_model * llama_get_model   (const struct llama_context * ctx);
     LLAMA_API           llama_memory_t   llama_get_memory  (const struct llama_context * ctx);

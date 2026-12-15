@@ -628,6 +628,7 @@ llama_context::llama_context(
     cparams.embeddings_nextn        = false;
     cparams.embeddings_nextn_masked = false;
     cparams.offload_kqv             = params.offload_kqv;
+    cparams.two_lane_prefill        = params.two_lane_prefill;
     cparams.no_perf                 = params.no_perf;
 
     // +1: id n_layer() taps the output of the last layer ("input" of the head)
@@ -1851,6 +1852,88 @@ void llama_context::sched_reserve() {
         }
     }
 
+    // halo-hybrid: two-lane prefill. Consecutive prefill ubatches are built on two schedulers and their splits are
+    // submitted alternately (ggml_backend_sched_graph_compute_async_pair), so one device's experts overlap the
+    // other's attention. Costs a second set of compute buffers. Needs >= 2 non-CPU backends, no pipeline
+    // parallelism, and a target context: a draft's second scheduler would collide with this one.
+    // `ctx_other` is set only for the draft architectures the context constructor keeps it for (Gemma4-assistant,
+    // EAGLE3, DFlash, qwen4exp); an MTP draft runs the target's own model with `ctx_type = MTP`, so it is identified
+    // by the type instead -- without that check it passes `n_gpu >= 2` (its backends are the model's devices) and
+    // allocates a second compute-buffer set it can never pair on.
+    cparams.prefill_lanes = 1;
+    {
+        const bool lanes_req = cparams.two_lane_prefill;
+        int n_gpu = 0;
+        for (auto & backend : backends) {
+            if (ggml_backend_dev_type(ggml_backend_get_device(backend.get())) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+                n_gpu++;
+            }
+        }
+        const bool is_draft_ctx = cparams.ctx_other != nullptr || cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP;
+        // A ROUTED EXPERT TIER THAT IS CACHE-MANAGED IS REFUSED (r369 for the delivery's host tier, widened at
+        // r502 to upstream's `--moe-cache-mib` engine).  The pair shares its BACKENDS between the lanes
+        // (`ggml_backend_sched_graph_compute_async_pair` asserts `sched_a->backends[i] == sched_b->backends[i]`),
+        // so every piece of state that hangs off a backend is shared, and two of them cannot serve two lanes:
+        //   * the H2D staging slots (`stage_buffer`/`stage_upload`, one set per backend, slot `b` = one buffer of
+        //     that one backend), which is why the staging pipeline is a SINGLE-lane transport and the pair path
+        //     turns it off (`sched->pipe_on = false`) -- closed by construction, not by this gate;
+        //   * the routed expert engine (`moe-expert-cache.cu`): its arena, the per-table expert -> slot maps, the
+        //     in-place admission and the take-over promises are per DEVICE state with a host-side residency
+        //     policy and no notion of a lane, so two interleaved lanes both admit experts into ONE arena and both
+        //     rewrite the ids a consumer reads.  A second arena does not fit in VRAM, so this one cannot be
+        //     partitioned the way the stage slots could: the tier stays refused.
+        // Measured at r502 with the refusal removed (3 x R9700, `-sm layer -ot 'blk\.0\.attn_q\.weight=ROCm0'`,
+        // 35B-A3B Q8_0 `-ncmoe 40`, heat map pinned): **-11.8 %** prefill at `-ub 2048` (6107/6123 vs 6907/6933
+        // t/s), and the bench shapes abort (`GGML_ASSERT(id >= 0 && id < n_expert)` in the scheduler's ids
+        // readback) with real GPU page faults in the kernel journal.  Before that, the r369 port of the staging
+        // pipeline livelocked here.  Nothing is lost: this artifact's own record measures the tier as a loss
+        // anyway, at a wide ubatch.  `scripts/gate-two-lane-prefill.sh` pins the refusal (and its `--self-test`
+        // is this defect).
+        const bool is_host_expert = !model.moe_host_expert_bytes.empty() || cparams.moe_cache_size > 0;
+        if (lanes_req && n_gpu >= 2 && !cparams.pipeline_parallel && !model.no_alloc() &&
+                !is_draft_ctx && !is_host_expert) {
+            cparams.prefill_lanes = 2;
+
+            gf_res_prev_lane.reset(new llm_graph_result(max_nodes));
+            sched_lane.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), max_nodes, false, cparams.op_offload));
+            if (sched_lane) {
+                auto * gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get(), model.no_alloc(), nullptr, packed_kq_mask, false, 1);
+                if (!gf) {
+                    fprintf(stderr, "%s: warning: --two-lane-prefill (-tlp) ignored (failed to allocate compute buffers for the second prefill lane)\n", __func__);
+                    throw std::runtime_error("failed to allocate compute buffers for the second prefill lane");
+                }
+                // graph inputs live in host memory; stream-ordered copies instead of a host wait per split
+                // (prepare_ubatch drains the lane before rewriting its host inputs)
+                ggml_backend_sched_set_async_inputs(sched.get(),      true);
+                ggml_backend_sched_set_async_inputs(sched_lane.get(), true);
+                // and copies issued right behind their producer, otherwise a lane's output copy queues behind the
+                // other lane's split on the producing device and the consumer waits for both
+                ggml_backend_sched_set_eager_copies(sched.get(),      true);
+                ggml_backend_sched_set_eager_copies(sched_lane.get(), true);
+                for (size_t i = 0; i < backend_ptrs.size(); ++i) {
+                    const size_t size = ggml_backend_sched_get_buffer_size(sched_lane.get(), backend_ptrs[i]);
+                    if (size > 1) {
+                        LLAMA_LOG_INFO("%s: %10s compute buffer size = %8.2f MiB (prefill lane 2)\n", __func__,
+                                ggml_backend_buft_name(backend_buft[i]), size / 1024.0 / 1024.0);
+                    }
+                }
+                LLAMA_LOG_INFO("%s: two-lane prefill enabled (--two-lane-prefill)\n", __func__);
+            } else {
+                fprintf(stderr, "%s: warning: --two-lane-prefill (-tlp) ignored (failed to create the second prefill scheduler)\n", __func__);
+                cparams.prefill_lanes = 1;
+            }
+        } else if (lanes_req) {
+            // `host_experts` is a host-resident routed tier; `moe_cache` is upstream's `--moe-cache-mib`
+            // engine on device-resident experts -- the same shared per-device arena state, hence the same
+            // refusal (r502).
+            fprintf(stderr, "%s: warning: --two-lane-prefill (-tlp) ignored (n_gpu = %d, pipeline_parallel = %d, draft = %d, "
+                    "host_experts = %d, moe_cache = %d, no_alloc = %d)\n",
+                    __func__, n_gpu, cparams.pipeline_parallel, (int) is_draft_ctx,
+                    (int) !model.moe_host_expert_bytes.empty(), (int) (cparams.moe_cache_size > 0),
+                    (int) model.no_alloc());
+        }
+    }
+
     // wip/moe-verify-fusions (narrow-2): re-affirm the pinned narrow-2 floor for the MTP draft context
     // from its measured compute size.  The region is established lazily on the draft's first allocation
     // (its widest reserve); this keeps the pin at least as large as that layout.  A no-op for the target
@@ -1972,6 +2055,10 @@ uint32_t llama_context::n_batch() const {
 
 uint32_t llama_context::n_ubatch() const {
     return cparams.n_ubatch;
+}
+
+uint32_t llama_context::n_prefill_lanes() const {
+    return cparams.prefill_lanes;
 }
 
 uint32_t llama_context::n_seq_max() const {
@@ -2878,7 +2965,7 @@ bool llama_context::set_adapter_cvec(
     // one), so 512 MiB is comfortably below anything worth reclaiming.
     static const size_t GGML_DROP_RESERVE_SLACK_BYTES = (size_t) 512 << 20;
 
-llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
+llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret, int lane) {
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
         ret = GGML_STATUS_FAILED;
@@ -3017,7 +3104,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     // post-prefill re-arm sizes against the FULL (disarmed) arena instead of the ring-reduced one.  It does
     // NOT piggyback on the compute-buffer drop: the drop only fires when the work boundary actually grew,
     // while the ring is used on every wide pass.  `stage_set` is a no-op when the state already matches.
-    if (!model.moe_host_expert_bytes.empty() && cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP) {
+    // halo-hybrid: lane-0 state.  These two blocks drop / re-reserve `sched` (lane 0) and refresh the
+    // context's lane-0 expectations, so they must not run again for the lane-1 ubatch that the pair path
+    // prepares right after this one -- re-running the narrow->wide drop there releases lane 0's
+    // allocation AFTER it was prepared, and the pair then asserts (sched_a->is_alloc).
+    if (lane == 0 && !model.moe_host_expert_bytes.empty() && cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP) {
         const bool ring_arm = ubatch.n_tokens >= 64;
         // wip/slab-ring-region (issue #164): the narrow -> wide drop below exists only to force the wide
         // view to re-place ABOVE a carved stage region so the ring arms.  When the slab carved no hole
@@ -3049,7 +3140,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             ggml_backend_sched_drop_buffers(sched.get());
         }
     }
-    if (drop_now) {
+    if (drop_now && lane == 0) {
         ggml_backend_sched_drop_buffers(sched.get());
         // re-reserve the widest post-prefill (verify) layout so the first decode graphs fit.
         // The reserve must use the CURRENT ubatch's sequence count, not a fixed 1: the memory context
@@ -3162,16 +3253,18 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         }
     }
 
-    const bool alt = sched_alt_for(ubatch);
+    const bool alt = (lane == 0) ? sched_alt_for(ubatch) : false;
     sched_alt_select(alt);
 
-    auto * res = get_gf_res_prev(alt);
+    auto * res = (lane == 0) ? get_gf_res_prev(alt) : lane_res(lane);
     auto * gf  = res->get_gf();
 
     // the new graph parameters
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
-    const auto gparams = graph_params(res, ubatch, mctx, gtype);
+    const auto gparams = graph_params(res, ubatch, mctx, gtype, lane);
 
+    // halo-hybrid: the graph-reuse state is tracked per lane (lane 0 in gf_res_prev_active, lane 1 in its own)
+    llm_graph_result * & act = (lane == 0) ? gf_res_prev_active : gf_res_prev_active_lane;
     // Under pipeline parallelism (-sm layer, n_copies = 4), reusing the previous graph keeps
     // sched->cur_copy pinned to one slot and forces the full ggml_backend_sched_synchronize()
     // below, serializing all pipeline stages.  Because kv-cache bucketing keeps n_kv constant
@@ -3188,7 +3281,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     const bool skip_reuse_for_pipeline =
         cparams.pipeline_parallel && ubatch.n_tokens > 65 && !pipeline_prefill_reuse;
 
-    if (!graph_reuse_disable && !skip_reuse_for_pipeline && gf_res_prev_active == res && res->can_reuse(gparams)) {
+    if (!graph_reuse_disable && !skip_reuse_for_pipeline && act == res && res->can_reuse(gparams)) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
 
         // with pipeline parallelism, the previous graph_compute_async may still be running
@@ -3200,11 +3293,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
         n_reused++;
     } else {
-        gf_res_prev_active = nullptr;
+        act = nullptr;
         res->reset();
 
-        ggml_backend_sched_reset(sched.get());
-        ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
+        ggml_backend_sched_reset(lane_sched(lane));
+        ggml_backend_sched_set_eval_callback(lane_sched(lane), cparams.cb_eval, cparams.cb_eval_user_data);
 
         //const auto t_start_us = ggml_time_us();
 
@@ -3226,7 +3319,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
                 ggml_backend_dev_slab_compute_plain(d.dev, sched_alt_in_use);
             }
         }
-        const bool alloc_ok = ggml_backend_sched_alloc_graph(sched.get(), gf);
+        const bool alloc_ok = ggml_backend_sched_alloc_graph(lane_sched(lane), gf);
         if (is_draft) {
             for (const auto & d : model.devices) {
                 ggml_backend_dev_slab_compute_narrow2(d.dev, false);
@@ -3239,17 +3332,37 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             return nullptr;
         }
 
-        gf_res_prev_active = res;
+        act = res;
     }
 
     // set the input data for the input tensors
     {
         //const auto t_start_us = ggml_time_us();
 
+        // halo-hybrid: two-lane prefill uses stream-ordered host input copies. The previous pair (or single
+        // graph) on the shared backends may still be reading this lane's host inputs, so drain before rewriting
+        // them (ggml_backend_sched_synchronize covers every backend the lane shares).
+        if (sched_lane) {
+            ggml_backend_sched_synchronize(lane_sched(lane));
+        }
+
         // FIXME this call causes a crash if any model inputs were not used in the graph and were therefore not allocated
         res->set_inputs(&ubatch);
 
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
+    }
+
+    ret = GGML_STATUS_SUCCESS;
+
+    return res;
+}
+
+llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
+    // halo-hybrid: the single-lane path. The two-lane pair path prepares its two consecutive ubatches on the two
+    // lanes (prepare_ubatch) and computes them together with graph_compute_pair.
+    auto * res = prepare_ubatch(ubatch, gtype, mctx, ret, 0);
+    if (!res) {
+        return nullptr;
     }
 
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
@@ -3703,8 +3816,28 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     llama_memory_context_ptr mctx;
 
+    // halo-hybrid: with two prefill lanes a batch of fewer than two full ubatches would leave a lopsided pair
+    // (2048 + 687) or a lone ubatch that runs on one device at a time; split it into two ubatches, the first taking
+    // LLAMA_LANES_SPLIT_FRAC of it (rounded up to 64 tokens, the chunked-GDN chunk). Only batches of at least
+    // LLAMA_LANES_SPLIT_MIN tokens (default 1024); LLAMA_LANES_SPLIT_MIN=0 disables. Batches above 2 x n_ubatch keep
+    // the plain split.
+    // The gate MIRRORS the pair gate below, field for field: a batch is only split when its two halves will actually
+    // be paired.  A workload that declines the pair (the F1 layer-input path)
+    // and is split anyway pays a narrower ubatch and gains nothing -- measured on 35B-A3B Q8_0 + DFlash2, pp2048:
+    // 3981.8 -> 3427.4 t/s (-13.9 %) before the two gates agreed.
+    uint32_t n_ubatch_eff = cparams.n_ubatch;
+    if (cparams.prefill_lanes >= 2 && sched_lane != nullptr && cparams.cb_eval == nullptr &&
+            !cparams.embeddings_layer_inp_dev) {
+        static const uint32_t split_min  = (uint32_t) (getenv("LLAMA_LANES_SPLIT_MIN")  ? atoi(getenv("LLAMA_LANES_SPLIT_MIN"))  : 1024);
+        static const double   split_frac = std::clamp(getenv("LLAMA_LANES_SPLIT_FRAC") ? atof(getenv("LLAMA_LANES_SPLIT_FRAC")) : 0.55, 0.1, 0.9);
+        const uint32_t n = n_tokens_all;
+        if (split_min > 0 && n >= split_min && n < 2*cparams.n_ubatch) {
+            n_ubatch_eff = std::min(cparams.n_ubatch, (uint32_t) GGML_PAD((uint32_t) (n*split_frac + 0.5), 64));
+        }
+    }
+
     while (true) {
-        mctx = memory->init_batch(*balloc, cparams.n_ubatch, embd_all);
+        mctx = memory->init_batch(*balloc, n_ubatch_eff, embd_all);
         if (!mctx) {
             return -2;
         }
@@ -3770,11 +3903,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     }();
 
     // complete the async device->host readbacks issued for one ubatch
-    auto sync_readback = [&](ggml_tensor * t) {
+    auto sync_readback = [&](ggml_tensor * t, ggml_backend_sched_t sched_x) {
         if (t == nullptr) {
             return;
         }
-        ggml_backend_t backend = ggml_backend_sched_get_tensor_backend(sched.get(), t);
+        ggml_backend_t backend = ggml_backend_sched_get_tensor_backend(sched_x, t);
         if (backend != nullptr) {
             ggml_backend_synchronize(backend);
         }
@@ -3823,6 +3956,249 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         ggml_backend_event_wait(h_nextn_backend, ev_h_nextn_read.get());
     }
 
+    // remove this ubatch's positions from the memory module and map a failed compute to a return code
+    auto ubatch_fail = [&](const llama_ubatch & ub, ggml_status st) -> int {
+        llama_pos pos_min[LLAMA_MAX_SEQ];
+        for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
+            pos_min[s] = std::numeric_limits<llama_pos>::max();
+        }
+        for (uint32_t i = 0; i < ub.n_tokens; ++i) {
+            const auto & seq_id = ub.seq_id[i][0];
+            pos_min[seq_id] = std::min(pos_min[seq_id], ub.pos[i]);
+        }
+        for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
+            if (pos_min[s] == std::numeric_limits<llama_pos>::max()) {
+                continue;
+            }
+            LLAMA_LOG_WARN("%s: removing memory module entries for seq_id = %d, pos = [%d, +inf)\n", __func__, s, pos_min[s]);
+            memory->seq_rm(s, pos_min[s], -1);
+        }
+        switch (st) {
+            case GGML_STATUS_ABORTED:      return  2;
+            case GGML_STATUS_ALLOC_FAILED: return -2;
+            case GGML_STATUS_FAILED:       return -3;
+            default:                       return -1;
+        }
+    };
+
+    // halo-hybrid: count a ubatch's output rows (same rule as the loop's own output counting)
+    auto count_outputs = [&](const llama_ubatch & ub) -> int32_t {
+        if (n_outputs_all == n_tokens_all) {
+            return ub.n_tokens;
+        }
+        int32_t n = 0;
+        for (uint32_t i = 0; i < ub.n_tokens; i++) {
+            n += (int32_t) (ub.output[i] != 0);
+        }
+        return n;
+    };
+
+    // halo-hybrid: extract a computed ubatch's outputs (logits / embeddings / F1 layer inputs / nextn / sampler
+    // rows) into the host buffers, update the running counters, and - when another ubatch follows - sync the
+    // backends so the async readbacks have completed before the next graph reuses the output buffers.  On backends
+    // whose pinned async device->host copy is not ordered against the compute stream (observed on ROCm) the next
+    // ubatch otherwise overwrites the source before an earlier copy reads it, and the host rows end up holding a
+    // later ubatch's data (multi-ubatch per-token outputs: perplexity / KLD, and the server's multi-sequence
+    // batches).  A single-ubatch decode has nothing to order against and pays nothing.  The per-token readbacks
+    // (the DFlash layer inputs, the unmasked nextn embeddings) also run in a ubatch without outputs (a prompt chunk
+    // that does not end its prompt), so they need the same wait there: the next ubatch's input upload waits only for
+    // this graph's compute, not for the copies queued after it, and was observed (Windows, ROCm) to overwrite a
+    // layer input before its copy had read it.
+    // sched_x is the scheduler that owns the graph: the main path passes sched.get(), the lane paths pass
+    // sched.get() (lane 0) or sched_lane.get() (lane 1).
+    auto extract_outputs = [&](const llm_graph_result * res, const llama_ubatch & ub, ggml_backend_sched_t sched_x,
+                               int32_t n_outputs_cur, bool has_next) {
+        n_outputs = n_outputs_cur;
+        auto * t_logits  = res->get_logits();
+        auto * t_embd    = cparams.embeddings       ? res->get_embd()     : nullptr;
+        auto * t_h_nextn = cparams.embeddings_nextn ? res->get_h_nextn()  : nullptr;
+
+        if (t_embd && res->get_embd_pooled()) {
+            t_embd = res->get_embd_pooled();
+        }
+
+        auto * t_embd_span = cparams.embeddings && ub.span ? res->get_embd_span() : nullptr;
+
+        // extract logits
+        if (logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ub, sampling.samplers)) {
+            ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched_x, t_logits);
+            GGML_ASSERT(backend_res != nullptr);
+            GGML_ASSERT(logits.data != nullptr);
+
+            float * logits_out = logits.data + n_outputs_prev*n_vocab;
+
+            if (n_outputs) {
+                GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
+                GGML_ASSERT((n_outputs_prev + n_outputs)*n_vocab <= (int64_t) logits.size);
+                ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
+            }
+        }
+
+        // extract embeddings
+        if (embd.data && t_embd_span) {
+            output_embd_spans(ub, t_embd_span);
+        } else if (embd.data && t_embd && n_outputs > 0) {
+            ggml_backend_t backend_embd = ggml_backend_sched_get_tensor_backend(sched_x, t_embd);
+            GGML_ASSERT(backend_embd != nullptr);
+
+            switch (cparams.pooling_type) {
+                case LLAMA_POOLING_TYPE_NONE:
+                    {
+                        // extract token embeddings -- the row width is the GRAPH TENSOR's (`t_embd->ne[0]`),
+                        // never `n_embd_out()`: a model whose graph embeds at `n_embd` (qwen4exp/hc,
+                        // `dsv4_hc_mult` x `n_embd`) declares a WIDER output for its nextn hidden, and sizing
+                        // the row by it over-read the packed rows (TODO #394).  Mirror of the release tree's fix.
+                        GGML_ASSERT(embd.data != nullptr);
+                        const int64_t n_embd_row = t_embd->ne[0];
+                        embd_row = (size_t) n_embd_row;
+                        float * embd_out = embd.data + n_outputs_prev*n_embd_row;
+
+                        if (n_outputs) {
+                            GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
+                            GGML_ASSERT((n_outputs_prev + n_outputs)*n_embd_row <= (int64_t) embd.size);
+                            ggml_backend_tensor_get_async(backend_embd, t_embd, embd_out, 0, n_outputs*n_embd_row*sizeof(float));
+                        }
+                    } break;
+                case LLAMA_POOLING_TYPE_MEAN:
+                case LLAMA_POOLING_TYPE_CLS:
+                case LLAMA_POOLING_TYPE_LAST:
+                    {
+                        // extract sequence embeddings (cleared before processing each batch)
+                        auto & embd_seq_out = embd_seq;
+
+                        // the pooled row width is the TENSOR's own (see the NONE arm above, TODO #394)
+                        const int64_t n_embd_row = t_embd->ne[0];
+                        embd_row = (size_t) n_embd_row;
+
+                        for (uint32_t s = 0; s < ub.n_seqs_unq; ++s) {
+                            const llama_seq_id seq_id  = ub.seq_id_unq[s];
+                            const int32_t      seq_idx = ub.seq_idx[seq_id];
+
+                            embd_seq_out[seq_id].resize(n_embd_row);
+                            ggml_backend_tensor_get_async(backend_embd, t_embd, embd_seq_out[seq_id].data(), (n_embd_row*seq_idx)*sizeof(float), n_embd_row*sizeof(float));
+                        }
+                    } break;
+                case LLAMA_POOLING_TYPE_RANK:
+                    {
+                        // extract the rerank score - n_cls_out floats per sequence
+                        auto & embd_seq_out = embd_seq;
+
+                        const uint32_t n_cls_out = hparams.n_cls_out;
+
+                        for (uint32_t s = 0; s < ub.n_seqs_unq; ++s) {
+                            const llama_seq_id seq_id  = ub.seq_id_unq[s];
+                            const int32_t      seq_idx = ub.seq_idx[seq_id];
+
+                            embd_seq_out[seq_id].resize(n_cls_out);
+                            ggml_backend_tensor_get_async(backend_embd, t_embd, embd_seq_out[seq_id].data(), (n_cls_out*seq_idx)*sizeof(float), n_cls_out*sizeof(float));
+                        }
+                    } break;
+                case LLAMA_POOLING_TYPE_UNSPECIFIED:
+                    {
+                        GGML_ABORT("unknown pooling type");
+                    }
+            }
+        }
+
+        // [TAG_EXTRACT_TARGET_EMBEDDINGS]
+        bool extract_all_idxs = extract_layer_inputs(res, n_tokens_prev_l, ub.n_tokens, sched_x);
+        const bool layer_inp_read = extract_all_idxs;
+        bool nextn_read = false;
+
+        // extract nextn embeddings before
+        // only meaningful in LLAMA_POOLING_TYPE_NONE (per-token); other pooling modes are ignored.
+        {
+            const bool masked    = cparams.embeddings_nextn_masked;
+            const int64_t n_rows = masked ? n_outputs       : (int64_t) ub.n_tokens;
+            const int64_t offset = masked ? n_outputs_prev  : n_tokens_prev_l;
+            const bool nextn_rows = embd_nextn.data && t_h_nextn && n_rows > 0 &&
+                                    cparams.pooling_type == LLAMA_POOLING_TYPE_NONE;
+
+            // set_embeddings_nextn_from: an unmasked ub whose every row is below its sequence's threshold is not
+            // read back (its host rows stay stale).  Embedding (vision) rows are always read: under M-RoPE the text
+            // after an image resumes at a jumped section-0 position, so the last image row can be the h(p - 1) of an
+            // ingested row although its own position is below the threshold.  The scan runs only when the nextn rows
+            // are extracted at all, so a decode without them (every non-MTP run) is untouched.
+            bool nextn_unneeded = false;
+            if (nextn_rows && !masked && nextn_readback_skip) {
+                nextn_unneeded = true;
+                for (uint32_t i = 0; i < ub.n_tokens && nextn_unneeded; ++i) {
+                    if (ub.type ? ub.type[i] != 0 : ub.token == nullptr) {
+                        nextn_unneeded = false;
+                        break;
+                    }
+                    for (int32_t j = 0; j < ub.n_seq_id[i] && nextn_unneeded; ++j) {
+                        const llama_seq_id s = ub.seq_id[i][j];
+                        nextn_unneeded = s >= 0 && s < LLAMA_MAX_SEQ && ub.pos[i] < embd_nextn_from[s];
+                    }
+                }
+            }
+
+            // the device buffer replaces the host extraction when it is active (build_h_nextn_dev(), #31927)
+            if (nextn_rows && !write_h_nextn) {
+                if (nextn_unneeded) {
+                    // the host row bookkeeping below is kept: embd_batch_idxs must stay aligned with the dense unmasked
+                    // host rows, or output_reorder()'s nextn permutation would place a later ub's rows wrongly
+                    extract_all_idxs = true;
+                } else {
+                    ggml_backend_t backend_h = ggml_backend_sched_get_tensor_backend(sched_x, t_h_nextn);
+                    GGML_ASSERT(backend_h != nullptr);
+
+                    const uint32_t n_embd  = hparams.n_embd_out();
+                    float * embd_nextn_out = embd_nextn.data + offset*n_embd;
+
+                    GGML_ASSERT((offset + n_rows)*n_embd <= (int64_t) embd_nextn.size);
+                    ggml_backend_tensor_get_async(backend_h, t_h_nextn, embd_nextn_out, 0, n_rows*n_embd*sizeof(float));
+                    nextn_read = true;
+                    extract_all_idxs = extract_all_idxs || !masked;
+                }
+            }
+        }
+
+        if (extract_all_idxs) {
+            GGML_ASSERT(ub.data && ub.data->batch_idxs.size() == ub.n_tokens);
+            GGML_ASSERT(embd_batch_idxs.size() == (size_t) n_tokens_prev_l);
+            const auto & batch_idxs = ub.data->batch_idxs;
+            embd_batch_idxs.insert(embd_batch_idxs.end(), batch_idxs.begin(), batch_idxs.end());
+        }
+
+        if (has_samplers) {
+            const auto stride = n_vocab;
+
+            // async copy the sampling data from the backend to the host
+            copy_tensor_async_rows(res->t_sampled,        sampling.sampled,    1,      n_outputs_prev, sched_x);
+            copy_tensor_async_rows(res->t_sampled_logits, sampling.logits,     stride, n_outputs_prev, sched_x, &sampling.logits_count);
+            copy_tensor_async_rows(res->t_sampled_probs,  sampling.probs,      stride, n_outputs_prev, sched_x, &sampling.probs_count);
+            copy_tensor_async_rows(res->t_candidates,     sampling.candidates, stride, n_outputs_prev, sched_x, &sampling.candidates_count);
+        }
+
+        n_outputs_prev += n_outputs;
+        n_tokens_prev_l  += ub.n_tokens;
+
+        static const bool readback_sync = [] { const char * e = getenv("GGML_READBACK_SYNC"); return e == nullptr || atoi(e) != 0; }();
+        // F1 (issue #240): with the in-graph stores there is no layer-input readback to order (the copy that needed
+        // it no longer exists, and syncing the device once per ubatch would serialize a multi-ubatch prefill) -
+        // except for an embedding ubatch, which fills the host rows the draft reads.
+        if (has_next && readback_sync && (n_outputs > 0 || layer_inp_read || nextn_read)) {
+            sync_readback(t_logits, sched_x);
+            sync_readback(t_embd, sched_x);
+            sync_readback(t_h_nextn, sched_x);
+            if (layer_inp_read) {
+                for (uint32_t il = 0; il < cparams.embeddings_layer_inp.size(); ++il) {
+                    if (cparams.embeddings_layer_inp[il]) {
+                        sync_readback(res->get_layer_inp((int) il), sched_x);
+                    }
+                }
+            }
+            if (has_samplers) {
+                for (ggml_tensor * t : res->t_sampled)        { sync_readback(t, sched_x); }
+                for (ggml_tensor * t : res->t_sampled_logits) { sync_readback(t, sched_x); }
+                for (ggml_tensor * t : res->t_sampled_probs)  { sync_readback(t, sched_x); }
+                for (ggml_tensor * t : res->t_candidates)     { sync_readback(t, sched_x); }
+            }
+        }
+    };
+
     do {
         const auto & ubatch = mctx->get_ubatch();
 
@@ -3843,6 +4219,61 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
 
         ggml_status status;
+
+        // halo-hybrid: two-lane prefill. A wide ubatch (a plain prefill chunk) is prepared on lane 0 and, when the
+        // next ubatch is also wide, on lane 1; the two are computed with interleaved splits
+        // (ggml_backend_sched_graph_compute_async_pair) so the two devices overlap. Either partner may carry the
+        // batch's outputs (the sub-ubatch split above puts them on the second ubatch): the outputs are extracted per
+        // lane after compute, so the single-lane path below is left untouched.  The F1 layer-input
+        // reads are the exception: they run on 0-output ubatches, so that workload stays on the single-lane path.
+        if (cparams.prefill_lanes >= 2 && sched_lane != nullptr && cparams.cb_eval == nullptr &&
+                !cparams.embeddings_layer_inp_dev &&
+                ubatch.n_tokens > 1) {
+            const auto gtype_lane = ctx_type_to_graph_type(cparams.ctx_type);
+            const int32_t n_outputs_a = n_outputs;
+            auto * res_a = prepare_ubatch(ubatch, gtype_lane, mctx.get(), status, 0);
+            if (!res_a) {
+                return ubatch_fail(ubatch, status);
+            }
+            bool paired = false;
+            const bool have_next = mctx->next();
+            if (have_next) {
+                const auto & ubn = mctx->get_ubatch();
+                const int32_t n_out_n = count_outputs(ubn);
+                if (ubn.n_tokens > 1) {
+                    // two consecutive wide ubatches: pair them, one per lane (outputs allowed on either)
+                    const llama_ubatch ubatch_b = ubn;
+                    n_outputs = n_out_n;
+                    auto * res_b = prepare_ubatch(ubatch_b, gtype_lane, mctx.get(), status, 1);
+                    if (!res_b) {
+                        return ubatch_fail(ubatch_b, status);
+                    }
+                    if (graph_compute_pair(true) == GGML_STATUS_SUCCESS) {
+                        n_tokens_prev = std::max(n_tokens_prev, ubatch_b.n_tokens);
+                        const bool has_next = mctx->next();
+                        extract_outputs(res_a, ubatch,   sched.get(),      n_outputs_a, has_next);
+                        extract_outputs(res_b, ubatch_b, sched_lane.get(), n_out_n,     has_next);
+                        if (!has_next) {
+                            break;
+                        }
+                        paired = true;
+                    }
+                }
+            }
+            if (paired) {
+                continue;
+            }
+            // no partner (last ubatch, or the next one is narrow): this ubatch runs alone on lane 0
+            if (graph_compute(res_a->get_gf(), true) != GGML_STATUS_SUCCESS) {
+                return ubatch_fail(ubatch, status);
+            }
+            extract_outputs(res_a, ubatch, sched.get(), n_outputs_a, have_next);
+            n_tokens_prev = ubatch.n_tokens;
+            if (!have_next) {
+                break;
+            }
+            continue;   // mctx is already at the next (narrow) ubatch; the loop processes it on its own
+        }
 
         const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
 
@@ -4045,44 +4476,12 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         n_outputs_prev += n_outputs;
         n_tokens_prev_l  += ubatch.n_tokens;
 
+        // NOTE (re-cut at r486): this loop keeps its INLINE readback (our tree's, with the TODO #394 row-width
+        // fix).  The patch's original hunk moved it into extract_outputs(); whoever resolves it by keeping the
+        // inline block must also drop that call, or the counters advance twice.  The two-lane arms above use
+        // extract_outputs() directly.
         if (!mctx->next()) {
             break;
-        }
-
-        // Another ubatch follows and will reuse this graph's output tensors.  The readbacks above
-        // copied them into the persistent host output buffers asynchronously, so make sure those
-        // copies have completed before the next graph overwrites the source.  On backends whose
-        // pinned async device->host copy is not ordered against the compute stream (observed on
-        // ROCm) the next ubatch otherwise overwrites the source before an earlier copy reads it,
-        // and the host rows end up holding a later ubatch's data (multi-ubatch per-token outputs:
-        // perplexity / KLD, and the server's multi-sequence batches).  A single-ubatch decode has
-        // nothing to order against and pays nothing.
-        // The per-token readbacks (the DFlash layer inputs, the unmasked nextn embeddings) also run in a ubatch without
-        // outputs (a prompt chunk that does not end its prompt), so they need the same wait there: the next ubatch's input
-        // upload waits only for this graph's compute, not for the copies queued after it, and was observed (Windows, ROCm)
-        // to overwrite a layer input before its copy had read it.
-        static const bool readback_sync = getenv("GGML_READBACK_SYNC") == nullptr || atoi(getenv("GGML_READBACK_SYNC")) != 0;
-        // the layer-input readbacks also run in a ubatch without outputs (a prompt chunk that does not end its
-        // prompt), so they need the same wait: the next ubatch's input upload waits only for this graph's compute,
-        // not for the copies queued after it (Windows, ROCm: observed overwriting a layer input before its copy
-        // read it).
-        if (readback_sync && (n_outputs > 0 || layer_inp_read || nextn_read)) {
-            sync_readback(t_logits);
-            sync_readback(t_embd);
-            sync_readback(t_h_nextn);
-            if (layer_inp_read) {
-                for (uint32_t il = 0; il < cparams.embeddings_layer_inp.size(); ++il) {
-                    if (cparams.embeddings_layer_inp[il]) {
-                        sync_readback(res->get_layer_inp((int) il));
-                    }
-                }
-            }
-            if (has_samplers) {
-                for (ggml_tensor * t : res->t_sampled)        { sync_readback(t); }
-                for (ggml_tensor * t : res->t_sampled_logits) { sync_readback(t); }
-                for (ggml_tensor * t : res->t_sampled_probs)  { sync_readback(t); }
-                for (ggml_tensor * t : res->t_candidates)     { sync_readback(t); }
-            }
         }
     } while (true);
 
@@ -4380,7 +4779,11 @@ ggml_backend_buffer_type_t llama_context::output_host_buft() const {
     return buft;
 }
 
-bool llama_context::extract_layer_inputs(const llm_graph_result * res, size_t token_offset, size_t n_tokens) {
+bool llama_context::extract_layer_inputs(const llm_graph_result * res, size_t token_offset, size_t n_tokens,
+        ggml_backend_sched_t sched_x) {
+    if (sched_x == nullptr) {
+        sched_x = sched.get();
+    }
     if (cparams.embeddings_layer_inp_dev) {
         return false;
     }
@@ -4411,7 +4814,7 @@ bool llama_context::extract_layer_inputs(const llm_graph_result * res, size_t to
         const size_t dst_offset = token_offset * row_floats;
         GGML_ASSERT(dst_offset + nfloats <= embd_layer_inp[il].size);
 
-        ggml_backend_t backend = ggml_backend_sched_get_tensor_backend(sched.get(), t);
+        ggml_backend_t backend = ggml_backend_sched_get_tensor_backend(sched_x, t);
         GGML_ASSERT(backend != nullptr);
         // Tensor-split backends require a zero source offset.
         ggml_backend_tensor_get_async(backend, t, embd_layer_inp[il].data + dst_offset, 0, nbytes);
@@ -4559,6 +4962,18 @@ llm_graph_result * llama_context::get_gf_res_prev(bool alt) {
     return res.get();
 }
 
+// halo-hybrid: lane 0 is the main scheduler and its graph-reuse state; lane 1 is the second prefill lane
+ggml_backend_sched_t llama_context::lane_sched(int lane) const {
+    return (lane == 0 || !sched_lane) ? sched.get() : sched_lane.get();
+}
+
+llm_graph_result * llama_context::lane_res(int lane) {
+    if (lane == 0 || !gf_res_prev_lane) {
+        return get_gf_res_prev(0);
+    }
+    return gf_res_prev_lane.get();
+}
+
 // pack sampler outputs into as few sequences as possible before using sequences without samplers
 static void ubatch_prepare_reserve(
               llama_ubatch                            & ubatch,
@@ -4618,7 +5033,7 @@ static void ubatch_prepare_reserve(
 
 ggml_cgraph * llama_context::graph_reserve(
         uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs_l, const llama_memory_context_i * mctx, bool split_only, size_t * sizes,
-        bool packed_kq_mask, bool reserve_injection) {
+        bool packed_kq_mask, bool reserve_injection, int lane) {
     LLAMA_LOG_DEBUG("%s: reserving a graph for ubatch with n_tokens = %4u, n_seqs = %2u, n_outputs = %4u\n", __func__, n_tokens, n_seqs, n_outputs_l);
     GGML_ASSERT(n_outputs_l >= 1);
 
@@ -4627,7 +5042,7 @@ ggml_cgraph * llama_context::graph_reserve(
         LLAMA_LOG_DEBUG("%s: making n_tokens a multiple of n_seqs - n_tokens = %u, n_seqs = %u, n_outputs = %u\n", __func__, n_tokens, n_seqs, n_outputs_l);
     }
 
-    ggml_backend_sched_reset(sched.get());
+    ggml_backend_sched_reset(lane_sched(lane));
 
     // when the scheduler is reset, we cannot reuse old graphs, so we reset the previous graph results
     for (auto & res : gf_res_prev) {
@@ -4635,6 +5050,9 @@ ggml_cgraph * llama_context::graph_reserve(
     }
     gf_res_prev_active = nullptr;
     gf_res_prev_active_alt = nullptr;
+    if (lane != 0) {
+        gf_res_prev_active_lane = nullptr;
+    }
 
     // store the n_outputs as it is, and restore it afterwards
     // TODO: not sure if needed, might simplify in the future by removing this
@@ -4649,7 +5067,7 @@ ggml_cgraph * llama_context::graph_reserve(
 
     auto * res = gf_res_reserve.get();
 
-    auto gparams = graph_params(res, ubatch, mctx, ctx_type_to_graph_type(cparams.ctx_type));
+    auto gparams = graph_params(res, ubatch, mctx, ctx_type_to_graph_type(cparams.ctx_type), lane);
 
     // The derived kq mask is a *per-batch* optimization, so a batch it cannot serve allocates the
     // packed mask, n_kv*n_tokens*2 bytes - and at a deep context that is hundreds of MiB, which a
@@ -4707,9 +5125,9 @@ ggml_cgraph * llama_context::graph_reserve(
     // initialize scheduler with the specified graph
     if (split_only) {
         if (sizes) {
-            ggml_backend_sched_reserve_size(sched.get(), gf, sizes);
+            ggml_backend_sched_reserve_size(lane_sched(lane), gf, sizes);
         } else {
-            ggml_backend_sched_split_graph(sched.get(), gf);
+            ggml_backend_sched_split_graph(lane_sched(lane), gf);
         }
     } else {
         // wip/moe-verify-fusions (narrow-2): the MTP draft context (identified by `ctx_other`, set for
@@ -4728,7 +5146,7 @@ ggml_cgraph * llama_context::graph_reserve(
                 ggml_backend_dev_slab_compute_narrow2(d.dev, true);
             }
         }
-        const bool reserved = ggml_backend_sched_reserve(sched.get(), gf);
+        const bool reserved = ggml_backend_sched_reserve(lane_sched(lane), gf);
         if (is_draft) {
             for (const auto & d : model.devices) {
                 ggml_backend_dev_slab_compute_narrow2(d.dev, false);
@@ -4748,13 +5166,15 @@ llm_graph_params llama_context::graph_params(
                         llm_graph_result * res,
                       const llama_ubatch & ubatch,
             const llama_memory_context_i * mctx,
-                          llm_graph_type   gtype) const {
+                          llm_graph_type   gtype,
+                       int          lane) const {
+    sched_build = lane_sched(lane);
     return {
         /*.model       =*/ &model,
         /*.cparams     =*/ cparams,
         /*.ubatch      =*/ ubatch,
         /*.gtype       =*/ gtype,
-        /*.sched       =*/ sched.get(),
+        /*.sched       =*/ lane_sched(lane),
         /*.backend_cpu =*/ backend_cpu,
         /*.cvec        =*/ cvec.get(),
         /*.loras       =*/ loras.get(),
@@ -4820,6 +5240,15 @@ ggml_status llama_context::graph_compute(
         set_n_threads_fn.second(set_n_threads_fn.first, n_threads);
     }
 
+    // halo-hybrid: eager copies and async inputs (two-lane prefill) require the previous graphs to be done before
+    // host inputs are rewritten.  prepare_ubatch drains before its own set_inputs, so this only has to cover a
+    // graph (memory updates) that follows a pair without going through it.
+    if (cparams.prefill_lanes >= 2 && lanes_sync_pending) {
+        ggml_backend_sched_synchronize(sched.get());
+        ggml_backend_sched_synchronize(sched_lane.get());
+        lanes_sync_pending = false;
+    }
+
     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
@@ -4831,6 +5260,29 @@ ggml_status llama_context::graph_compute(
     }
 
     // fprintf(stderr, "splits: %d\n", ggml_backend_sched_get_n_splits(sched));
+
+    return status;
+}
+
+// halo-hybrid: compute the graphs prepared on both lanes with their splits interleaved (see
+// ggml_backend_sched_graph_compute_async_pair). Neither graph is synchronized here; the next prepare_ubatch drains
+// the shared backends before rewriting its host inputs, and lanes_sync_pending covers a graph that skips it.
+ggml_status llama_context::graph_compute_pair(bool batched) {
+    GGML_ASSERT(sched_lane);
+
+    const int n_threads = batched ? cparams.n_threads_batch : cparams.n_threads;
+    for (const auto & set_n_threads_fn : set_n_threads_fns) {
+        set_n_threads_fn.second(set_n_threads_fn.first, n_threads);
+    }
+
+    auto status = ggml_backend_sched_graph_compute_async_pair(sched.get(), sched_lane.get());
+    if (status != GGML_STATUS_SUCCESS) {
+        LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async_pair failed with error %d\n", __func__, status);
+    } else {
+        // the host inputs of both lanes may still be in flight; a graph that follows this pair without going
+        // through prepare_ubatch must drain first
+        lanes_sync_pending = true;
+    }
 
     return status;
 }
@@ -4868,7 +5320,7 @@ llm_graph_cb llama_context::graph_get_cb() const {
                 for (const auto & backend : backends) {
                     if (ggml_backend_get_device(backend.get()) == dev_layer) {
                         if (ggml_backend_supports_op(backend.get(), cur)) {
-                            ggml_backend_sched_set_tensor_backend(sched.get(), cur, backend.get());
+                            ggml_backend_sched_set_tensor_backend(sched_build ? sched_build : sched.get(), cur, backend.get());
                         }
                     }
                 }
@@ -7268,6 +7720,7 @@ llama_context_params llama_context_default_params() {
         /*.kv_unified                  =*/ false,
         /*.drop_compute_buffers        =*/ false,
         /*.pos_2d                      =*/ false,
+        /*.two_lane_prefill            =*/ false,
         /*.sampler                     =*/ nullptr,
         /*.n_sampler                   =*/ 0,
         /*.ctx_other                   =*/ nullptr,
@@ -7581,6 +8034,10 @@ uint32_t llama_n_batch(const llama_context * ctx) {
 
 uint32_t llama_n_ubatch(const llama_context * ctx) {
     return ctx->n_ubatch();
+}
+
+uint32_t llama_n_prefill_lanes(const llama_context * ctx) {
+    return ctx->n_prefill_lanes();
 }
 
 uint32_t llama_n_seq_max(const llama_context * ctx) {

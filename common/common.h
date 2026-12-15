@@ -693,6 +693,10 @@ struct common_params {
     bool swa_full          = false; // use full-size SWA cache (https://github.com/ggml-org/llama.cpp/pull/13194#issuecomment-2868343055)
     bool kv_unified        = false; // enable unified KV cache
 
+    // --two-lane-prefill / -tlp: run consecutive prefill ubatches on two backend schedulers with interleaved
+    // splits.  OFF by default; an ineligible layout logs a WARN and stays single-lane.
+    bool two_lane_prefill  = false;
+
     // release the wide-prefill compute layout at the prefill->decode transition so the MoE expert-cache
     // arena can be sized large.  ON by default everywhere: under the movable-boundary slab a later wide
     // prefill reclaims the wide layout by MOVING THE SLAB BOUNDARY (evicting only the arena tables that

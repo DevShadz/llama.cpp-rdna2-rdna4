@@ -16638,7 +16638,20 @@ static ggml_backend_event_t ggml_backend_cuda_device_event_new(ggml_backend_dev_
     ggml_cuda_set_device(dev_ctx->device);
 
     cudaEvent_t event;
-    CUDA_CHECK(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
+    // block 0019 (two-lane-prefill): only the elapsed-time diagnostic (GGML_SCHED_PAIR_DEBUG>=3) needs a TIMING
+    // event, and a timing event is the more expensive one to record.  Keep every other event non-timing so the
+    // patch costs the default path nothing.  `hipEventDefault`/`cudaEventDefault` and the elapsed-time query
+    // have no hipify alias, so they follow the `#ifdef GGML_USE_HIP` form this file already uses (the per-op
+    // timing block) -- an unguarded `hip*` spelling does not compile for CUDA (nvcc).
+    static const bool timing_events = [] {
+        const char * e = getenv("GGML_SCHED_PAIR_DEBUG");
+        return e != nullptr && atoi(e) >= 3;
+    }();
+#ifdef GGML_USE_HIP
+    CUDA_CHECK(cudaEventCreateWithFlags(&event, timing_events ? hipEventDefault : hipEventDisableTiming));
+#else
+    CUDA_CHECK(cudaEventCreateWithFlags(&event, timing_events ? cudaEventDefault : cudaEventDisableTiming));
+#endif
 
     return new ggml_backend_event {
         /* .device  = */ dev,
@@ -16661,6 +16674,34 @@ static void ggml_backend_cuda_device_event_synchronize(ggml_backend_dev_t dev, g
 #endif
     CUDA_CHECK(cudaEventSynchronize((cudaEvent_t)event->context));
 }
+
+static bool ggml_backend_cuda_device_event_elapsed_time(ggml_backend_dev_t dev_a, ggml_backend_dev_t dev_b,
+        ggml_backend_event_t a, ggml_backend_event_t b, double * ms) {
+    (void) dev_a;
+    (void) dev_b;
+    float f = 0;
+    if (a == NULL || b == NULL) {
+        return false;
+    }
+#ifdef GGML_USE_HIP
+    const bool elapsed_ok = hipEventElapsedTime(&f, (hipEvent_t) a->context, (hipEvent_t) b->context) == hipSuccess;
+#else
+    const bool elapsed_ok = cudaEventElapsedTime(&f, (cudaEvent_t) a->context, (cudaEvent_t) b->context) == cudaSuccess;
+#endif
+    if (!elapsed_ok) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    *ms = f;
+    return true;
+}
+
+// wip/slab-ring-region (issue #164): the H2D staging-ring cap.  `GGML_CUDA_SLAB_RING_MIB` is a verbatim
+// per-GPU override; otherwise the context auto-sizes it (`slab_set_ring_cap`) from the ubatch and the
+// host-expert device count.  `g_ring_max_table` is stashed by the preflight so the recompute has the model
+// bound the cap clamps against.  6144 MiB is the fallback for a consumer that never auto-sizes.
+static size_t g_h2d_ring_cap_bytes = 0;
+static size_t g_ring_max_table    = 0;
 
 // wip/slab-ring-region (issue #164): the transport region's CAP, published by `llama_context` (`slab_set_stage_cap`)
 // together with one buffer's bytes (`slab_set_stage_unit`); the backend derives the region as `unit x depth`, capped
@@ -17506,6 +17547,7 @@ static const ggml_backend_device_i ggml_backend_cuda_device_interface = {
     /* .gtt_store_free_bytes      = */ ggml_backend_cuda_device_gtt_store_free_bytes,
     /* .gtt_store_arena_min       = */ ggml_backend_cuda_device_gtt_store_arena_min,
     /* .mem_pool_separate         = */ ggml_backend_cuda_device_mem_pool_separate,
+    /* .event_elapsed_time       = */ ggml_backend_cuda_device_event_elapsed_time,
 };
 
 // backend reg

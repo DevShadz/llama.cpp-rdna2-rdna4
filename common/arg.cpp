@@ -1857,6 +1857,19 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_KV_REGION_POOL"));
     add_opt(common_arg(
+        {"-tlp", "--two-lane-prefill"},
+        string_format("run consecutive prefill ubatches on two backend schedulers with interleaved splits, so one "
+                      "device's work overlaps another's (default: %s).  OFF by default.  Reaches only a -sm layer "
+                      "split with >= 2 non-CPU backends, pipeline parallelism off (e.g. any -ot override), a target "
+                      "context (never a draft) and no cache-managed routed-expert tier (-ncmoe / -lme / "
+                      "--host-experts / --moe-cache-mib); a requested run that cannot pair logs a WARN and stays "
+                      "single-lane",
+                      params.two_lane_prefill ? "enabled" : "disabled"),
+        [](common_params & params) {
+            params.two_lane_prefill = true;
+        }
+    ));
+    add_opt(common_arg(
         {"--cache-idle-slots"},
         {"--no-cache-idle-slots"},
         "save idle slots to the prompt cache on new task, and clear them when using unified KV (default: enabled, requires cache-ram)",

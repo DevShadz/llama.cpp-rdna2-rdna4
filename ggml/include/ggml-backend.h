@@ -323,6 +323,9 @@ extern "C" {
     GGML_API void                 ggml_backend_event_record(ggml_backend_event_t event, ggml_backend_t backend);
     GGML_API void                 ggml_backend_event_synchronize(ggml_backend_event_t event);
     GGML_API void                 ggml_backend_event_wait(ggml_backend_t backend, ggml_backend_event_t event);
+// elapsed milliseconds between two event records (a first, b second); negative when b was recorded before a.
+// Both events must have completed before the query.  Backend-provided; same backend family required.
+GGML_API bool                 ggml_backend_event_elapsed_time(ggml_backend_event_t a, ggml_backend_event_t b, double * ms);
 
     //
     // Backend device
@@ -619,6 +622,23 @@ extern "C" {
     GGML_API bool                 ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph); // returns success
     GGML_API enum ggml_status     ggml_backend_sched_graph_compute(ggml_backend_sched_t sched, struct ggml_cgraph * graph);
     GGML_API enum ggml_status     ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sched, struct ggml_cgraph * graph);
+    // Compute two already-allocated graphs (see ggml_backend_sched_alloc_graph) on two schedulers that share the same
+    // backends, submitting their splits alternately so that work of one graph on one device overlaps work of the
+    // other graph on another device. Neither scheduler may have an eval callback set.
+    // The two lanes may share persistent state (KV / recurrent caches): the submission is admitted only when the
+    // lanes have the same split structure or leave no cache hazards (GGML_SCHED_PAIR_DEBUG=1 logs the decision);
+    // otherwise the graphs run one after the other, still correct, just without overlap.
+    GGML_API enum ggml_status     ggml_backend_sched_graph_compute_async_pair(ggml_backend_sched_t sched_a, ggml_backend_sched_t sched_b);
+    // Copy host-resident graph inputs to their split backend with stream-ordered async copies instead of a host wait
+    // and a synchronous copy. The caller must not modify the input data until the graph has been computed
+    // (ggml_backend_sched_synchronize).
+    GGML_API void                 ggml_backend_sched_set_async_inputs(ggml_backend_sched_t sched, bool enable);
+    // Issue each cross-backend copy right after the split that produces its source, on the producer's queue, and
+    // make the consumer wait on an event instead of copying when it is submitted. Without this a copy is enqueued
+    // on the producer's queue only when the consumer is submitted, i.e. behind whatever else was queued there
+    // meanwhile (the other lane of ggml_backend_sched_graph_compute_async_pair), which serializes the devices.
+    // Same caller contract as async inputs: synchronize before the next graph. Needs backends with events.
+    GGML_API void                 ggml_backend_sched_set_eager_copies(ggml_backend_sched_t sched, bool enable);
     GGML_API void                 ggml_backend_sched_synchronize(ggml_backend_sched_t sched);
 
     // Reset all assignments and allocators - must be called before changing the node backends or allocating a new graph.
