@@ -288,9 +288,9 @@ static bool gdn_conv_snap_safe(const ggml_cgraph * cgraph, const ggml_cuda_gdn_c
     static const bool disabled = [] { const char * e = getenv("GGML_CUDA_DISABLE_GDN_CONV_SNAP"); return e != nullptr && atoi(e) != 0; }();
     if (disabled) return false;
     for (int a = 0; a < m.n_snap; ++a) {
-        // a skipped CPY also consumes the node after it (try_fuse returns the count of EXTRA nodes): that one must be a no-op
-        const int nx = m.snap_idx[a] + 1;
-        if (nx >= m.conv_idx || !gdn_conv_noop(cgraph->nodes[nx])) return false;
+        // Skipped directly as a single CPY node in ggml-cuda.cu (no extra node consumed), so snap_idx[a] + 1
+        // may be conv_idx itself (as in qwen4exp build_conv_state_at).
+        if (m.snap_idx[a] >= m.conv_idx) return false;
         if (live) {
             if ((!gdn_conv_dst_is_state(m.snap_dst[a], m.state) && gdn_conv_overlap(m.snap_dst[a], m.state)) ||
                     gdn_conv_overlap(m.snap_dst[a], m.x)) return false;
