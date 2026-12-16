@@ -61,7 +61,7 @@ template <int C, int V> struct alignas(128) shared {
     static __device__ __forceinline__ int lower_index(int r, int c) { return r * C + c; }
 };
 
-#if defined(AMPERE_MMA_AVAILABLE) || (defined(AMD_WMMA_AVAILABLE) && defined(RDNA3)) || defined(AMD_MFMA_AVAILABLE)
+#if defined(AMPERE_MMA_AVAILABLE) || (defined(AMD_WMMA_AVAILABLE) && (defined(RDNA3) || defined(RDNA4_M) || defined(RDNA4))) || defined(AMD_MFMA_AVAILABLE)
 using namespace ggml_cuda_mma;
 #ifdef GGML_USE_HIP
 using acc    = tile<16, 16, float, DATA_LAYOUT_J_MAJOR>;
@@ -147,7 +147,7 @@ template <int R, int C> __device__ __forceinline__ void store(matrix<R, C> & m, 
 // Keep recurrent state in FP32; pack high/residual BF16 operands inside the block.
 template <int C, int V, int BLOCKS = 1>
 static __global__ __launch_bounds__(256, BLOCKS) void gdn_single(ggml_cuda_gdn_mma_args a) {
-#if defined(AMPERE_MMA_AVAILABLE) || (defined(AMD_WMMA_AVAILABLE) && defined(RDNA3)) || defined(AMD_MFMA_AVAILABLE)
+#if defined(AMPERE_MMA_AVAILABLE) || (defined(AMD_WMMA_AVAILABLE) && (defined(RDNA3) || defined(RDNA4_M) || defined(RDNA4))) || defined(AMD_MFMA_AVAILABLE)
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     static_assert(256 % warp_size == 0, "block must span a whole number of waves");
     constexpr int warps = 256 / warp_size;
@@ -403,7 +403,9 @@ static __global__ __launch_bounds__(256, BLOCKS) void gdn_single(ggml_cuda_gdn_m
     }
 #else
     GGML_UNUSED_VARS(a);
+#if !defined(RDNA2)
     NO_DEVICE_CODE;
+#endif
 #endif // defined(AMPERE_MMA_AVAILABLE) || (defined(AMD_WMMA_AVAILABLE) && defined(RDNA3)) || defined(AMD_MFMA_AVAILABLE)
 }
 
@@ -443,6 +445,12 @@ static gdn_path select_gdn_mma_path(int device, const ggml_cuda_gdn_mma_args & a
     const auto & info = ggml_cuda_info().devices[device];
 #ifdef GGML_USE_HIP
     if (GGML_CUDA_CC_IS_RDNA3_5(info.cc)) {
+        if (a.n_tokens < 2048) {
+            return gdn_path::ar;
+        }
+        return init<16, 64>(device) ? gdn_path::slice64 : gdn_path::ar;
+    }
+    if (GGML_CUDA_CC_IS_RDNA4(info.cc) || GGML_CUDA_CC_IS_RDNA4_M(info.cc)) {
         if (a.n_tokens < 2048) {
             return gdn_path::ar;
         }
