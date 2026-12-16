@@ -834,8 +834,9 @@ bool ggml_cuda_router_topk_moe_ok(const ggml_backend_cuda_context & ctx, const g
             !ggml_cuda_should_use_mmvf(x, y->type, dev.cc, dev.warp_size, 1, /*mul_mat_id =*/ false)) {
         return false;
     }
-    // RDNA4, 256 experts: the one launch is slower than the two (Qwen3.6-35B-A3B tg128 about -1 % on R9700)
-    if (GGML_CUDA_CC_IS_RDNA4(dev.cc) && x->ne[1] > 128) {
+    // RDNA4, 256 experts: GGML_CUDA_ROUTER_TOPK_RDNA4=1 enables fused router+topk on RDNA4 (saves 28 launches/tok on 32-CU USB4 9060 XT)
+    static const bool router_topk_rdna4 = [] { const char * e = getenv("GGML_CUDA_ROUTER_TOPK_RDNA4"); return e == nullptr || atoi(e) != 0; }();
+    if (GGML_CUDA_CC_IS_RDNA4(dev.cc) && x->ne[1] > 128 && !router_topk_rdna4) {
         return false;
     }
     // mul_mat_vec_f's block size choice (mmvf.cu): the fewest K iterations, the smallest block on a tie

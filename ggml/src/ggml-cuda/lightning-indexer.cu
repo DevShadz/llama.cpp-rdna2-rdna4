@@ -863,13 +863,131 @@ __global__ __launch_bounds__(128) void qsa_indexer_wmma16_keyreg(
 #endif
 }
 
+template <typename K>
+__global__ __launch_bounds__(256) void qsa_indexer_fdot2_rdna2(
+        const char * q, const char * k, const char * w, const char * mask,
+        char * dst, indexer_layout s) {
+#if defined(RDNA2) && defined(V_DOT2_F32_F16_AVAILABLE)
+    const int tid    = threadIdx.y * 32 + threadIdx.x;
+    const int qfirst = int(blockIdx.y) * 16;
+    const int kfirst = int(blockIdx.x) * 64;
+    const int stream = blockIdx.z;
+
+    // 16 query tokens x 4 heads x 128 dims as half2 (16 KiB) + 64 keys x 128 dims padded +2 (16.5 KiB)
+    __shared__ half2 q_shared[16][4][64];
+    __shared__ half2 k_shared[64][66];
+
+#pragma unroll
+    for (int i = tid; i < 16 * 4 * 32; i += 256) {
+        const int row   = i / 128;
+        const int h     = (i / 32) % 4;
+        const int c4    = i % 32;
+        const int token = qfirst + row;
+        float4 val = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (token < s.nq) {
+            const float * src = (const float *) (q + size_t(stream) * s.q3 + size_t(token) * s.q2 + size_t(h) * s.q1);
+            const int d = 4 * c4;
+            val = make_float4(src[d], src[d + 1], src[d + 2], src[d + 3]);
+        }
+        q_shared[row][h][2 * c4 + 0] = __float22half2_rn(make_float2(val.x, val.y));
+        q_shared[row][h][2 * c4 + 1] = __float22half2_rn(make_float2(val.z, val.w));
+    }
+
+#pragma unroll
+    for (int i = tid; i < 64 * 32; i += 256) {
+        const int row = i / 32;
+        const int c4  = i % 32;
+        const int key = kfirst + row;
+        half2 lo = make_half2(0.0f, 0.0f);
+        half2 hi = lo;
+        if (key < s.nk) {
+            const K * src = (const K *) (k + size_t(stream) * s.k3 + size_t(key) * s.k2);
+            const int d = 4 * c4;
+            if constexpr (std::is_same_v<K, half>) {
+                lo = half2(src[d],     src[d + 1]);
+                hi = half2(src[d + 2], src[d + 3]);
+            } else {
+                lo = __float22half2_rn(make_float2(float(src[d]),     float(src[d + 1])));
+                hi = __float22half2_rn(make_float2(float(src[d + 2]), float(src[d + 3])));
+            }
+        }
+        k_shared[row][2 * c4 + 0] = lo;
+        k_shared[row][2 * c4 + 1] = hi;
+    }
+    __syncthreads();
+
+    const int tq = tid / 16; // 0..15 query token
+    const int kl = tid % 16; // 0..15 key lane -> keys kl + j*16 (j = 0..3)
+
+    float qk[4][4] = {{0.0f}};
+
+#pragma unroll 4
+    for (int c = 0; c < 64; c += 2) {
+        half2 k0[4], k1[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint2 kv = *(const uint2 *) &k_shared[kl + j * 16][c];
+            k0[j] = *reinterpret_cast<const half2 *>(&kv.x);
+            k1[j] = *reinterpret_cast<const half2 *>(&kv.y);
+        }
+
+        half2 q0[4], q1[4];
+#pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            const uint2 qv = *(const uint2 *) &q_shared[tq][h][c];
+            q0[h] = *reinterpret_cast<const half2 *>(&qv.x);
+            q1[h] = *reinterpret_cast<const half2 *>(&qv.y);
+        }
+
+#pragma unroll
+        for (int h = 0; h < 4; ++h) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                ggml_cuda_mad(qk[h][j], q0[h], k0[j]);
+            }
+        }
+#pragma unroll
+        for (int h = 0; h < 4; ++h) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                ggml_cuda_mad(qk[h][j], q1[h], k1[j]);
+            }
+        }
+    }
+
+    const int token = qfirst + tq;
+    if (token < s.nq) {
+        const float * wr = (const float *) (w + size_t(stream) * s.w3 + size_t(token) * s.w1);
+        const float w0 = wr[0], w1 = wr[1], w2 = wr[2], w3 = wr[3];
+        const half  * mr = (const half *) (mask + size_t(stream % s.nm) * s.m3 + size_t(token) * s.m1);
+        float       * out = (float *) (dst + size_t(stream) * s.d3 + size_t(token) * s.d1);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int key = kfirst + kl + j * 16;
+            if (key < s.nk) {
+                const float value = fmaxf(qk[0][j], 0.0f) * w0
+                                  + fmaxf(qk[1][j], 0.0f) * w1
+                                  + fmaxf(qk[2][j], 0.0f) * w2
+                                  + fmaxf(qk[3][j], 0.0f) * w3;
+                out[key] = value + float(mr[key]);
+            }
+        }
+    }
+#else
+    GGML_UNUSED_VARS(q, k, w, mask, dst, s);
+    NO_DEVICE_CODE;
+#endif
+}
+
 // The 4-head WMMA kernel is the RDNA3_5 (gfx1151) shipped arm.  RDNA3_0 (gfx1100) shares the gfx11
 // WMMA builtin, so the kernel compiles there; it is gated OPT-IN via
 // GGML_CUDA_LIGHTNING_INDEXER4_GFX1100 until a gfx1151 session A/Bs qwen4exp prefill end-to-end.
 // RDNA4 (gfx1201) uses the same ggml_cuda_mma tile abstraction but the gfx12 fragment layout
 // (DATA_LAYOUT_I_MAJOR A/B instead of the gfx11 MIRRORED one) -- ported 2026-09-23, default ON;
 // GGML_CUDA_LIGHTNING_INDEXER4_GFX1201=0 forces the generic vec fallback for an A/B.
+// RDNA2 (gfx103x) uses qsa_indexer_fdot2_rdna2 backed by dedicated v_dot2_f32_f16 hardware.
 static bool indexer4_arch_enabled(int cc) {
+    if (GGML_CUDA_CC_IS_RDNA2(cc)) { return true; }
     if (GGML_CUDA_CC_IS_RDNA3_5(cc)) { return true; }
     if (GGML_CUDA_CC_IS_RDNA3_0(cc)) {
         static const int v = getenv("GGML_CUDA_LIGHTNING_INDEXER4_GFX1100")
@@ -910,6 +1028,18 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
     const auto * q=dst->src[0], * k=dst->src[1], * w=dst->src[2], * m=dst->src[3];
     indexer_layout s{q->nb[1],q->nb[2],q->nb[3],k->nb[2],k->nb[3],w->nb[1],w->nb[3],
         m->nb[1],m->nb[3],dst->nb[1],dst->nb[3],int(q->ne[2]),int(k->ne[2]),int(m->ne[3])};
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    if (GGML_CUDA_CC_IS_RDNA2(cc)) {
+        const dim3 grid((s.nk+63)/64,(s.nq+15)/16,q->ne[3]), block(32,8);
+        ggml_cuda_kernel_launch_params launch(grid,block,0,ctx.stream());
+        if (k->type==GGML_TYPE_F32) {
+            ggml_cuda_kernel_launch(qsa_indexer_fdot2_rdna2<float>,launch,(const char*)q->data,(const char*)k->data,(const char*)w->data,(const char*)m->data,(char*)dst->data,s);
+        } else {
+            ggml_cuda_kernel_launch(qsa_indexer_fdot2_rdna2<half>,launch,(const char*)q->data,(const char*)k->data,(const char*)w->data,(const char*)m->data,(char*)dst->data,s);
+        }
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     const dim3 grid((s.nk+63)/64,(s.nq+15)/16,q->ne[3]), block(32,4);
     ggml_cuda_kernel_launch_params launch(grid,block,0,ctx.stream());
     if (k->type==GGML_TYPE_F32) {

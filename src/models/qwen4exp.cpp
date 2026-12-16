@@ -3547,6 +3547,14 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     cb(Kcur, "Kcur", il);
     cb(Vcur, "Vcur", il);
 
+    // Emit Q, K, V back-to-back in the graph so mmvq row-concat / dual-output fuses them into one launch.
+    static const bool qkv_adjacent = [] { const char * e = getenv("LLAMA_QKV_ADJACENT"); return e == nullptr || atoi(e) != 0; }();
+    if (qkv_adjacent) {
+        ggml_build_forward_expand(gf, Qcur_full);
+        ggml_build_forward_expand(gf, Kcur);
+        ggml_build_forward_expand(gf, Vcur);
+    }
+
     ggml_tensor * Qcur = ggml_view_3d(ctx0, Qcur_full, n_embd_head, n_head, n_tokens,
         ggml_element_size(Qcur_full) * n_embd_head * 2,
         ggml_element_size(Qcur_full) * n_embd_head * 2 * n_head, 0);

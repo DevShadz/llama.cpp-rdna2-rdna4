@@ -3695,7 +3695,87 @@ int ggml_cuda_gate_beta_merged_try_fuse(ggml_backend_cuda_context & ctx, const g
 int ggml_cuda_gate_beta_verify_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
     static const bool fuse_gate_beta_verify = [] { const char * e = getenv("GGML_CUDA_FUSE_GATE_BETA_VERIFY"); return e == nullptr || atoi(e) != 0; }();
     // The pair can span two concurrent branch streams (GGML_CUDA_GRAPH_OPT=1): decline until they join.
-    if (!ctx.stream_context().concurrent_events.empty() || i + 8 >= cgraph->n_nodes || cgraph->nodes[i]->op != GGML_OP_MUL_MAT) {
+    static const bool fuse_beta_alpha_cat   = [] { const char * e = getenv("GGML_CUDA_FUSE_BETA_ALPHA_CAT"); return e == nullptr || atoi(e) != 0; }();
+    if (!ctx.stream_context().concurrent_events.empty() || cgraph->nodes[i]->op != GGML_OP_MUL_MAT) {
+        return 0;
+    }
+
+    // Merged ssm_beta_alpha_cat (Q8_0 [K, 2*nvh], rows 0..nvh-1 = beta, rows nvh..2*nvh-1 = alpha)
+    // followed by beta_view -> SIGMOID and alpha_view -> ADD(dt) -> SOFTPLUS -> MUL(ssm_a) -> RESHAPE
+    // (in either order).  Fuses 3 launches (matmul + sigmoid + gate chain) into one across nt = 1..8.
+    if (fuse_beta_alpha_cat && i + 7 < cgraph->n_nodes && cgraph->nodes[i]->src[0]->type == GGML_TYPE_Q8_0) {
+        ggml_tensor * ba = cgraph->nodes[i];
+        const ggml_op ops_ab[8] = {
+            GGML_OP_MUL_MAT, GGML_OP_VIEW, GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_MUL,
+            GGML_OP_RESHAPE, GGML_OP_VIEW, GGML_OP_UNARY
+        };
+        const int out_ab[2] = { i + 5, i + 7 };
+        const ggml_op ops_ba[8] = {
+            GGML_OP_MUL_MAT, GGML_OP_VIEW, GGML_OP_UNARY, GGML_OP_VIEW, GGML_OP_ADD,
+            GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_RESHAPE
+        };
+        const int out_ba[2] = { i + 2, i + 7 };
+        const bool match_ab = ggml_can_fuse_subgraph(cgraph, i, 8, ops_ab, out_ab, 2) &&
+                              ggml_cuda_check_fusion_memory_ranges(cgraph, i, 8, out_ab, 2);
+        const bool match_ba = !match_ab &&
+                              ggml_can_fuse_subgraph(cgraph, i, 8, ops_ba, out_ba, 2) &&
+                              ggml_cuda_check_fusion_memory_ranges(cgraph, i, 8, out_ba, 2);
+        if (match_ab || match_ba) {
+            ggml_tensor * alpha_v  = cgraph->nodes[match_ab ? i + 1 : i + 3];
+            ggml_tensor * bias     = cgraph->nodes[match_ab ? i + 2 : i + 4];
+            ggml_tensor * softplus = cgraph->nodes[match_ab ? i + 3 : i + 5];
+            ggml_tensor * gate_mul = cgraph->nodes[match_ab ? i + 4 : i + 6];
+            ggml_tensor * gate_r   = cgraph->nodes[match_ab ? i + 5 : i + 7];
+            ggml_tensor * beta_v   = cgraph->nodes[match_ab ? i + 6 : i + 1];
+            ggml_tensor * beta_sig = cgraph->nodes[match_ab ? i + 7 : i + 2];
+
+            const int64_t nvh = ba->src[0]->ne[1] / 2;
+            const bool wiring_ok =
+                (ba->src[0]->ne[1] % 2 == 0) && nvh > 0 &&
+                alpha_v->view_src == ba && alpha_v->view_offs == (size_t) nvh * sizeof(float) &&
+                beta_v->view_src == ba && beta_v->view_offs == 0 &&
+                softplus->src[0] == bias &&
+                gate_r->src[0] == gate_mul &&
+                beta_sig->src[0] == beta_v;
+
+            const ggml_tensor * dt    = nullptr;
+            const ggml_tensor * ssm_a = nullptr;
+            if (wiring_ok) {
+                if (bias->src[0] == alpha_v) {
+                    dt = bias->src[1];
+                } else if (bias->src[1] == alpha_v) {
+                    dt = bias->src[0];
+                }
+                if (gate_mul->src[0] == softplus) {
+                    ssm_a = gate_mul->src[1];
+                } else if (gate_mul->src[1] == softplus) {
+                    ssm_a = gate_mul->src[0];
+                }
+            }
+            const bool type_ok =
+                dt && ssm_a &&
+                dt->type == GGML_TYPE_F32 && ssm_a->type == GGML_TYPE_F32 &&
+                ggml_get_unary_op(softplus) == GGML_UNARY_OP_SOFTPLUS &&
+                ggml_get_unary_op(beta_sig) == GGML_UNARY_OP_SIGMOID &&
+                ba->src[1]->type == GGML_TYPE_F32 &&
+                ba->src[1]->ne[2] == 1 && ba->src[1]->ne[3] == 1 &&
+                (ba->src[1]->ne[1] == 1 || (fuse_gate_beta_verify && ba->src[1]->ne[1] <= MMVQ_MAX_BATCH_SIZE)) &&
+                ggml_is_contiguous(gate_mul) && ggml_is_contiguous(beta_sig) &&
+                ggml_nelements(gate_mul) == nvh * ba->src[1]->ne[1] &&
+                ggml_nelements(beta_sig) == nvh * ba->src[1]->ne[1];
+            if (wiring_ok && type_ok) {
+                ggml_tensor w_beta  = *ba->src[0];
+                w_beta.ne[1] = nvh;
+                ggml_tensor w_alpha = *ba->src[0];
+                w_alpha.ne[1] = nvh;
+                w_alpha.data = (char *) ba->src[0]->data + (size_t) nvh * ba->src[0]->nb[1];
+                ggml_cuda_op_ssm_gate_beta(ctx, &w_alpha, &w_beta, ba->src[1], dt, ssm_a, gate_mul, beta_sig);
+                return 7;
+            }
+        }
+    }
+
+    if (i + 8 >= cgraph->n_nodes) {
         return 0;
     }
     const ggml_op ops[9] = {
