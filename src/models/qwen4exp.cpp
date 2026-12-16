@@ -1088,7 +1088,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_mix(
 
     // grouped RMSNorm: reduce over one stream, then scale all streams with the [n_embd, hc] gamma
     // the converter folded each gamma to (1 + w)
-    ggml_tensor * xn = ggml_mul(ctx0, ggml_rms_norm(ctx0, x, hparams.f_norm_rms_eps), w_norm);
+    ggml_tensor * xn = ggml_rms_norm(ctx0, x, hparams.f_norm_rms_eps);
+    // "norm" keeps the first op of the layer on the layer's device, so only the residual crosses a device boundary
+    cb(xn, "norm", il);
+    xn = ggml_mul(ctx0, xn, w_norm);
     xn = ggml_reshape_2d(ctx0, xn, hc_dim, nt);
     cb(xn, "hc_norm", il);
 
@@ -3847,33 +3850,44 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
             hist, hc_dim, il);
 
     ggml_tensor * conv_out = nullptr;
-    for (int64_t k = 0; k < kern; ++k) {
-        // tap k reads (kern-1-k)*dilation positions back
-        const int64_t start = hist - (kern - 1 - k) * dil;
+    if (cparams.fused_conv_2d_dw) {
+        // each channel is an image of one row, so the direct depthwise conv does the whole convolution in one op
+        ggml_tensor * img = ggml_reshape_4d(ctx0, padded, padded->ne[0], 1, hc_dim, n_seqs);
+        ggml_tensor * knl = ggml_reshape_4d(ctx0, model.layers[il].ple_conv1d, kern, 1, 1, hc_dim);
+        ggml_tensor * y   = ggml_conv_2d_dw_direct(ctx0, knl, img, 1, 1, 0, 0, dil, 1);
+        res->add_fused_node({LLM_FUSED_OP_CONV_2D_DW, y, il});
 
-        ggml_tensor * shifted = ggml_cont(ctx0,
-                ggml_transpose(ctx0,
-                        ggml_view_3d(ctx0, padded, n_seq_tokens, hc_dim, n_seqs,
-                                padded->nb[1], padded->nb[2],
-                                ggml_row_size(padded->type, start))));
+        // [n_seq_tokens, hc_dim, n_seqs] -> [hc_dim, n_seq_tokens, n_seqs]
+        conv_out = ggml_cont(ctx0, ggml_transpose(ctx0, ggml_reshape_3d(ctx0, y, n_seq_tokens, hc_dim, n_seqs)));
+    } else {
+        for (int64_t k = 0; k < kern; ++k) {
+            // tap k reads (kern-1-k)*dilation positions back
+            const int64_t start = hist - (kern - 1 - k) * dil;
 
-        // column k of the [kern, hc_dim] kernel is one weight per channel
-        ggml_tensor * wk = ggml_cont(ctx0,
-                ggml_view_2d(ctx0, model.layers[il].ple_conv1d, 1, hc_dim,
-                        model.layers[il].ple_conv1d->nb[1],
-                        k * model.layers[il].ple_conv1d->nb[0]));
-        // this kernel keeps the file type, so cast it before it multiplies an f32 activation
-        wk = ggml_reshape_1d(ctx0, wk, hc_dim);
-        if (wk->type != GGML_TYPE_F32) {
-            wk = ggml_cast(ctx0, wk, GGML_TYPE_F32);
+            ggml_tensor * shifted = ggml_cont(ctx0,
+                    ggml_transpose(ctx0,
+                            ggml_view_3d(ctx0, padded, n_seq_tokens, hc_dim, n_seqs,
+                                    padded->nb[1], padded->nb[2],
+                                    ggml_row_size(padded->type, start))));
+
+            // column k of the [kern, hc_dim] kernel is one weight per channel
+            ggml_tensor * wk = ggml_cont(ctx0,
+                    ggml_view_2d(ctx0, model.layers[il].ple_conv1d, 1, hc_dim,
+                            model.layers[il].ple_conv1d->nb[1],
+                            k * model.layers[il].ple_conv1d->nb[0]));
+            // this kernel keeps the file type, so cast it before it multiplies an f32 activation
+            wk = ggml_reshape_1d(ctx0, wk, hc_dim);
+            if (wk->type != GGML_TYPE_F32) {
+                wk = ggml_cast(ctx0, wk, GGML_TYPE_F32);
+            }
+
+            ggml_tensor * term = ggml_mul(ctx0, shifted, wk);
+            conv_out = conv_out ? ggml_add(ctx0, conv_out, term) : term;
         }
-
-        ggml_tensor * term = ggml_mul(ctx0, shifted, wk);
-        conv_out = conv_out ? ggml_add(ctx0, conv_out, term) : term;
     }
 
     conv_out = ggml_silu(ctx0, conv_out);
-    conv_out = ggml_reshape_3d(ctx0, ggml_cont(ctx0, conv_out), n_embd, hc, n_tokens);
+    conv_out = ggml_reshape_3d(ctx0, cparams.fused_conv_2d_dw ? conv_out : ggml_cont(ctx0, conv_out), n_embd, hc, n_tokens);
     cb(conv_out, "ple_conv_out", il);
 
     return ggml_add(ctx0, hidden, ggml_add(ctx0, gated, conv_out));

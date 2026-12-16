@@ -65,6 +65,8 @@ struct llama_cparams {
     bool auto_fhc;
     bool fused_top_k_mask;   // use fused top-k sparse attention mask
     bool auto_ftkm;
+    bool fused_conv_2d_dw;   // use the direct depthwise conv instead of shifted copies
+    bool auto_fcdw;
     bool fused_kv_rows;      // unified cache: attend to the cells of each sequence only (ggml_flash_attn_ext_rows)
     bool auto_fkvr;
     bool fused_hc_mix;       // use the fused hyper-connection mixer (qwen4exp decode)

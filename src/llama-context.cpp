@@ -340,6 +340,17 @@ static const llm_fused_op_probe llm_fused_op_top_k_mask_probe = {
     /*.query_supports_op =*/ true,
 };
 
+static const llm_fused_op_probe llm_fused_op_conv_2d_dw_probe = {
+    /*.op               =*/ LLM_FUSED_OP_CONV_2D_DW,
+    /*.name             =*/ "direct depthwise conv",
+    /*.n_tokens_per_seq =*/ 1,
+    /*.n_seqs           =*/ 0,
+    /*.require_gpu      =*/ false,
+    /*.require_kq_derived =*/ false,
+    /*.require_observed =*/ false,
+    /*.query_supports_op =*/ true,
+};
+
 // V3: the derived kq mask only changes the flash attention prefill path (the packed mask stays for
 // decode and small batches), so the probe is a prefill-shaped single sequence
 static const llm_fused_op_probe llm_fused_op_kq_derived_probe = {
@@ -428,6 +439,11 @@ static ggml_tensor * llm_fused_op_query_tensor(ggml_context * ctx, llm_fused_op 
             ggml_tensor * mask  = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 8, 1, 1, 1);
             ggml_tensor * top_k = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, 2, 1, 1, 1);
             return ggml_top_k_mask(ctx, mask, top_k, nullptr, nullptr, nullptr);
+        }
+        case LLM_FUSED_OP_CONV_2D_DW: {
+            ggml_tensor * knl = ggml_new_tensor_4d(ctx, GGML_TYPE_BF16, 4, 1, 1, 8);
+            ggml_tensor * img = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 10, 1, 8, 1);
+            return ggml_conv_2d_dw_direct(ctx, knl, img, 1, 1, 0, 0, 3, 1);
         }
         default:
             return nullptr;
@@ -836,6 +852,10 @@ llama_context::llama_context(
     // only the indexer models build this mask, skip the probe for the others
     cparams.fused_top_k_mask = true;
     cparams.auto_ftkm        = hparams.indexer_top_k > 0;
+
+    // only the PLE conv uses it, skip the probe for the other models
+    cparams.fused_conv_2d_dw = true;
+    cparams.auto_fcdw        = hparams.ple_conv_kernel > 0;
 
     // with causal attention, the batch size is limited by the context size
     cparams.n_batch = cparams.causal_attn ? std::min(cparams.n_ctx, params.n_batch) : params.n_batch;
@@ -1571,6 +1591,12 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
         LLAMA_LOG_INFO("%s: resolving fused top-k mask support:\n", func);
         resolve(llm_fused_op_top_k_mask_probe, cparams.fused_top_k_mask);
         cparams.auto_ftkm = false;
+    }
+
+    if (cparams.auto_fcdw) {
+        LLAMA_LOG_INFO("%s: resolving direct depthwise conv support:\n", func);
+        resolve(llm_fused_op_conv_2d_dw_probe, cparams.fused_conv_2d_dw);
+        cparams.auto_fcdw = false;
     }
 }
 
