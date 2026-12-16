@@ -86,6 +86,12 @@ struct ggml_cuda_mmq_config {
 
     constexpr __device__ int rows_per_warp() const {
 #if defined(AMD_MFMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+#if defined(RDNA4)
+        if (J >= 64 && J % 32 == 0 && I >= 32 && ((nthreads / 32) % 2 == 0) && I == (nthreads / 32) * 16 &&
+            type == GGML_TYPE_Q4_K) {
+            return 32;
+        }
+#endif // defined(RDNA4)
         return 16;
 #else
         return J >= 48 && J % 16 == 0 ? 32 : 16;
@@ -300,7 +306,20 @@ static constexpr __device__ int ggml_cuda_mmq_get_rows_per_warp(ggml_type type, 
 #define MMQ_DP4A_TXS_Q5_K    tile_x_sizes{I*MMQ_TILE_NE_K*2 + I, I*MMQ_TILE_NE_K/QI5_K   + I/QI5_K,     I*MMQ_TILE_NE_K/8 + I/8}
 #define MMQ_DP4A_TXS_Q6_K    tile_x_sizes{I*MMQ_TILE_NE_K*2 + I, I*MMQ_TILE_NE_K/QI6_K   + I/QI6_K,     I*MMQ_TILE_NE_K/8 + I/8}
 
-static constexpr __host__ __device__ tile_x_sizes mmq_get_dp4a_tile_x_sizes(ggml_type type, int I) {
+static constexpr __host__ __device__ bool ggml_cuda_mmq_rdna2_direct_y(ggml_type type) {
+    return type == GGML_TYPE_Q8_0 || type == GGML_TYPE_IQ4_XS || type == GGML_TYPE_IQ4_NL ||
+           type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K   || type == GGML_TYPE_Q6_K;
+}
+
+static __device__ __forceinline__ void ggml_cuda_mmq_lds_barrier() {
+#if defined(GGML_USE_HIP) && defined(RDNA2)
+    asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+#else
+    __syncthreads();
+#endif
+}
+
+static constexpr __host__ __device__ tile_x_sizes mmq_get_dp4a_tile_x_sizes(ggml_type type, int I, bool is_rdna2 = false) {
     switch (type) {
         case GGML_TYPE_Q1_0:    return MMQ_DP4A_TXS_Q8_0;
         case GGML_TYPE_Q2_0:    return MMQ_DP4A_TXS_Q8_0;
@@ -315,8 +334,8 @@ static constexpr __host__ __device__ tile_x_sizes mmq_get_dp4a_tile_x_sizes(ggml
         case GGML_TYPE_NVFP4:   return MMQ_DP4A_TXS_Q8_0_16;
         case GGML_TYPE_Q2_K:    return MMQ_DP4A_TXS_Q2_K;
         case GGML_TYPE_Q3_K:    return MMQ_DP4A_TXS_Q3_K;
-        case GGML_TYPE_Q4_K:    return MMQ_DP4A_TXS_Q4_K;
-        case GGML_TYPE_Q5_K:    return MMQ_DP4A_TXS_Q5_K;
+        case GGML_TYPE_Q4_K:    return is_rdna2 ? MMQ_DP4A_TXS_Q8_1 : MMQ_DP4A_TXS_Q4_K;
+        case GGML_TYPE_Q5_K:    return is_rdna2 ? MMQ_DP4A_TXS_Q8_1 : MMQ_DP4A_TXS_Q5_K;
         case GGML_TYPE_Q6_K:    return MMQ_DP4A_TXS_Q6_K;
         case GGML_TYPE_IQ2_XXS: return MMQ_DP4A_TXS_Q8_0;
         case GGML_TYPE_IQ2_XS:  return MMQ_DP4A_TXS_Q8_0_16;
@@ -335,7 +354,7 @@ static __host__ int ggml_cuda_mmq_get_nbytes_shared_x(const ggml_cuda_mmq_config
     if (config.use_mma_data_layout(cc)) {
         return config.I * ggml_cuda_mmq_get_sram_stride(config.sram_layout) * 4;
     }
-    const tile_x_sizes txs = mmq_get_dp4a_tile_x_sizes(config.type, config.I);
+    const tile_x_sizes txs = mmq_get_dp4a_tile_x_sizes(config.type, config.I, GGML_CUDA_CC_IS_RDNA2(cc));
     return (txs.qs + txs.dm + txs.sc) * 4;
 }
 
@@ -362,6 +381,9 @@ struct mmq_args {
 static size_t mmq_get_nbytes_shared(const ggml_cuda_mmq_config & config, const int cc) {
     const size_t nbs_ids = config.J*sizeof(int);
     const size_t nbs_x = ggml_cuda_mmq_get_nbytes_shared_x(config, cc);
+    if (GGML_CUDA_CC_IS_RDNA2(cc) && !config.use_mma_data_layout(cc) && ggml_cuda_mmq_rdna2_direct_y(config.type)) {
+        return nbs_ids + nbs_x;
+    }
     const size_t nbs_y = config.J * (sizeof(block_q8_1_mmq));
     return nbs_ids + nbs_x + GGML_PAD(nbs_y, config.nthreads*sizeof(int));
 }
