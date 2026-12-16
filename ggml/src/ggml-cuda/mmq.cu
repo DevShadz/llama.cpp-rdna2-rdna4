@@ -209,12 +209,35 @@ static void ggml_cuda_mmq_select_J(const ggml_type type, const bool fallback, co
     nthreads_best = 0;
     int ntiles_J_best = INT_MAX;
 
-    // RDNA3.5 and RDNA4 (as in r49's mul_mat_q_switch_J: mmq_routed_compact_arch_ok); RDNA4 gets the IQ-type bands
+    // RDNA2, RDNA3.5, and RDNA4 routed-compact J selection
     if (!has_gate && has_ids && mmq_rdna3_5_id_n_experts_ok(nchannels_y) && mmq_routed_compact_arch_ok(cc) && !fallback) {
-        // RDNA3.5 mul_mat_id: pick the J width from the rows-per-expert range instead of the generic
-        // tile-count loop (which sizes J to the flattened row count and leaves every per-expert tile
-        // mostly empty). Mirrors halo-box/strix-llama.cpp mmq_rdna3_5_id_get_J (gfx1151-measured).
-        if ((type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ3_XXS) &&
+        if (GGML_CUDA_CC_IS_RDNA2(cc)) {
+            const int64_t rows_per_expert = (ncols_dst + nchannels_y - 1) / nchannels_y;
+            static const int rdna2_j_override = [] {
+                const char * e = getenv("GGML_RDNA2_ID_J");
+                return e != nullptr ? atoi(e) : 0;
+            }();
+            // Size J slightly above the mean rows_per_expert to absorb Poisson routing tail variance
+            // and avoid splitting hot experts into 2 weight-reading tiles (measured +14.5% Q4_K / +3.8% IQ4_XS at rpe=16).
+            const int J_default =
+                (type == GGML_TYPE_Q8_0 || type == GGML_TYPE_IQ4_XS || type == GGML_TYPE_IQ4_NL ||
+                 type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K   || type == GGML_TYPE_Q6_K)
+                ? (rows_per_expert <=  6 ?  8 :
+                   rows_per_expert <= 12 ? 16 :
+                   rows_per_expert <= 20 ? 24 :
+                   rows_per_expert <= 28 ? 32 :
+                   rows_per_expert <= 44 ? 48 : 64)
+                : 0;
+            const int J_rdna2 = rdna2_j_override > 0 ? rdna2_j_override : J_default;
+            if (J_rdna2 != 0) {
+                const ggml_cuda_mmq_config config = ggml_cuda_mmq_get_config(type, J_rdna2, fallback, cc, prec_src1);
+                if (config.type != GGML_TYPE_COUNT && mmq_get_nbytes_shared(config, cc) <= smpbo) {
+                    J_best = J_rdna2;
+                    nthreads_best = config.nthreads;
+                    ntiles_J_best = 1;
+                }
+            }
+        } else if ((type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ3_XXS) &&
                 (ncols_dst + nchannels_y - 1) / nchannels_y == 48) {
             constexpr int J_rdna3_5 = 48;
             const ggml_cuda_mmq_config config = ggml_cuda_mmq_get_config(type, J_rdna3_5, fallback, cc, prec_src1);
@@ -423,7 +446,7 @@ static bool ggml_cuda_mul_mat_q_pair_impl(ggml_backend_cuda_context & ctx, ggml_
         const ggml_tensor * src0_i = src0s[i];
         const bool fallback = src0_i->ne[1] % 128 != 0;
         int64_t ncols_opt = ne12;
-        if (GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc)) {
+        if (GGML_CUDA_CC_IS_RDNA2(cc) || GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc)) {
             // each expert only sees ne12*n_expert_used/ne02 tokens on average
             ncols_opt = (ne12*n_expert_used + src0_i->ne[2] - 1) / src0_i->ne[2];
         }
@@ -519,7 +542,7 @@ static bool ggml_cuda_mul_mat_q_pair_impl(ggml_backend_cuda_context & ctx, ggml_
         // the first J that covers the row).  It must be set like ggml_cuda_mul_mat_q does; leaving
         // it 0 made every J give ntiles_x == 0, so the loop picked J=8 (the slowest tile).
         int64_t ncols_opt = ne12;
-        if (GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc)) {
+        if (GGML_CUDA_CC_IS_RDNA2(cc) || GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc)) {
             // each expert only sees ne12*n_expert_used/ne02 tokens on average
             ncols_opt = (ne12*dst_i->ne[1] + src0_i->ne[2] - 1) / src0_i->ne[2];
         }
@@ -592,6 +615,7 @@ void ggml_cuda_mul_mat_q(
 
     const int    id    = ggml_cuda_get_device();
     const int    cc    = ggml_cuda_info().devices[id].cc;
+    const int    nsm   = ggml_cuda_info().devices[id].nsm;
     const size_t smpbo = ggml_cuda_info().devices[id].smpbo;
     // halo-box merge (gated): chunk the q8_1 mmq-feed quantize on gfx1151 (see quantize.cuh)
     const int q8_1_chunks = ggml_cuda_quantize_mmq_q8_1_n_chunks(cc);
@@ -665,9 +689,10 @@ void ggml_cuda_mul_mat_q(
             // Each expert only sees ne12*n_expert_used/ne02 tokens on average.
             ncols_opt = (ne12*n_expert_used + ne02 - 1) / ne02;
         }
+        const bool has_gate = (fusion != nullptr && fusion->gate != nullptr);
         ggml_cuda_mmq_select_J(src0->type, fallback, cc, smpbo, prec_src1, ncols_opt,
             /*has_ids=*/ids != nullptr, /*nchannels_y=*/ids != nullptr ? ne02 : 1, ncols_dst,
-            /*has_gate=*/(fusion != nullptr && fusion->gate != nullptr), J_best, nthreads_best);
+            has_gate, J_best, nthreads_best);
         if (!ids && !fallback && GGML_CUDA_CC_IS_RDNA4(cc) && src0->type == GGML_TYPE_Q8_0 && prec_src1 == GGML_PREC_Q8 && J_best == 128) {
             const int ncu = ggml_cuda_info().devices[id].nsm * 2;
             if (((ne01 + 127) / 128) * ((ne11 + 127) / 128) < ncu) {
@@ -675,6 +700,19 @@ void ggml_cuda_mul_mat_q(
                 if (c64.type != GGML_TYPE_COUNT && mmq_get_nbytes_shared(c64, cc) <= smpbo) {
                     J_best = 64;
                     nthreads_best = c64.nthreads;
+                }
+            }
+        }
+        if (!ids && GGML_CUDA_CC_IS_RDNA2(cc) && J_best == 64) {
+            const int ncu_rdna2 = 2 * nsm;
+            const ggml_cuda_mmq_config cfg64 = ggml_cuda_mmq_get_config(src0->type, 64, fallback, cc, prec_src1);
+            const int64_t I_dst64 = has_gate ? cfg64.I / 2 : cfg64.I;
+            const int64_t ntiles64 = ((ncols_opt + 63) / 64) * ((ne01 + I_dst64 - 1) / I_dst64) * ne12 * ne13;
+            if (ntiles64 < ncu_rdna2) {
+                const ggml_cuda_mmq_config cfg32 = ggml_cuda_mmq_get_config(src0->type, 32, fallback, cc, prec_src1);
+                if (cfg32.type != GGML_TYPE_COUNT && cfg32.I < cfg64.I && mmq_get_nbytes_shared(cfg32, cc) <= smpbo) {
+                    J_best = 32;
+                    nthreads_best = cfg32.nthreads;
                 }
             }
         }
