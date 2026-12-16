@@ -1169,6 +1169,18 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     // other variant -- a ratio of 2, 3, 6, ... reaches GGML_ABORT("fatal error") at the end of
     // launch_fattn_tile_switch_ncols2 (upstream e38ea719b's bug, measured on the ROCm CI), so the
     // selection must report it unsupported instead of picking the tile kernel.
+    if (can_use_vector_kernel && GGML_CUDA_CC_IS_RDNA2(cc) && !ggml_cuda_fattn_rdna2_disabled()) {
+        const bool rdna2_qkv_fa =
+            (Q->ne[0] == 64 || Q->ne[0] == 128 || Q->ne[0] == 256) &&
+            (K->type == GGML_TYPE_F16 || K->type == GGML_TYPE_Q8_0 || K->type == GGML_TYPE_Q4_0 || K->type == GGML_TYPE_Q4_1) &&
+            (V->type == GGML_TYPE_F16 || V->type == GGML_TYPE_Q8_0 || V->type == GGML_TYPE_Q4_0 || V->type == GGML_TYPE_Q4_1) &&
+            dst->src[GGML_FA_EXT_SRC_KQ_DERIVED_CELL_POS] == nullptr &&
+            Q->ne[1] >= 2 && Q->ne[1] <= 8 &&
+            ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) != nullptr;
+        if (rdna2_qkv_fa) {
+            return BEST_FATTN_KERNEL_VEC;
+        }
+    }
     return tile_kernel;
 }
 

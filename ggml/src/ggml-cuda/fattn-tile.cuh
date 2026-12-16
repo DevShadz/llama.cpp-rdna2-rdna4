@@ -877,7 +877,7 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
             }
         }
 
-        KQ_max_new[jc0] = warp_reduce_max<warp_size>(KQ_max_new[jc0]);
+        KQ_max_new[jc0] = warp_reduce_max<warp_size, 1, false>(KQ_max_new[jc0]);
     }
 
     if constexpr (np == 1) {
@@ -890,7 +890,7 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
         }
         __syncthreads();
         KQ_max_new[0] = KQ_max_new_shared[(threadIdx.y & ~(np-1)) + threadIdx.x % np];
-        KQ_max_new[0] = warp_reduce_max<np>(KQ_max_new[0]);
+        KQ_max_new[0] = warp_reduce_max<np, 1, false>(KQ_max_new[0]);
     }
 
     // Calculate KQ softmax, write to shared KQ buffer, re-scale VKQ accumulators:
@@ -1178,7 +1178,11 @@ static __global__ void flash_attn_tile(
     // compiled only for GCN (see the launcher), so on RDNA this branch is the only trace of the arm.
 #ifndef GCN
     if constexpr (use_sparse) {
+#if defined(GGML_USE_HIP)
+        __builtin_trap();
+#else
         NO_DEVICE_CODE;
+#endif
         return;
     }
 #endif // GCN
@@ -1195,7 +1199,11 @@ static __global__ void flash_attn_tile(
                   s21, s22, s23,
                   ne31, ne32, ne33,
                   s31, s32, s33);
+#if defined(GGML_USE_HIP)
+        __builtin_trap();
+#else
         NO_DEVICE_CODE;
+#endif
         return;
     }
 
@@ -1467,7 +1475,7 @@ static __global__ void flash_attn_tile(
 
 #pragma unroll
     for (int jc0 = 0; jc0 < cpw; ++jc0) {
-        KQ_sum[jc0] = warp_reduce_sum<warp_size>(KQ_sum[jc0]);
+        KQ_sum[jc0] = warp_reduce_sum<warp_size, false, false>(KQ_sum[jc0]);
     }
 
     if constexpr (np > 1) {
@@ -1626,7 +1634,11 @@ static __global__ void flash_attn_tile(
               s21,  s22,  s23,
               ne31, ne32, ne33,
               s31,  s32,  s33, bias);
+#if defined(GGML_USE_HIP)
+    __builtin_trap();
+#else
     NO_DEVICE_CODE;
+#endif
 #endif // FLASH_ATTN_AVAILABLE
 }
 #ifdef __clang__
