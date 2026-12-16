@@ -13,6 +13,10 @@
 #include "ggml-alloc.h"
 #include "ggml-impl.h"
 
+extern "C" bool ggml_gallocr_try_switch_layout(
+        ggml_gallocr_t galloc, struct ggml_cgraph * graph,
+        const int * node_buffer_ids, const int * leaf_buffer_ids);
+
 #include <assert.h>
 #include <limits.h>
 #include <stdarg.h>
@@ -2971,6 +2975,16 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
 
     // allocate graph
     if (backend_ids_changed || !ggml_gallocr_alloc_graph(sched->galloc, &sched->graph)) {
+        // try switching to another cached layout (e.g. alternating between prefill and decode plans)
+        // before falling through to a full re-reserve that would shrink size_max bounds
+        if (ggml_gallocr_try_switch_layout(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids)) {
+            for (int i = 0; i < sched->n_backends; i++) {
+                ggml_backend_synchronize(sched->backends[i]);
+            }
+            if (ggml_gallocr_alloc_graph(sched->galloc, &sched->graph)) {
+                return true;
+            }
+        }
 #ifndef NDEBUG
         GGML_LOG_DEBUG("%s: failed to allocate graph, reserving (backend_ids_changed = %d)\n", __func__, backend_ids_changed);
 #endif
@@ -4242,11 +4256,19 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
             // earlier split's output, issued on this backend's stream AFTER that split's event was recorded.  With
             // the allocator reusing that output's region for this input, the copy could overwrite the output
             // before it was copied out.  Record a fresh event on the split backend and make the source wait on it.
+            // Use a PER-COPY event from the ring, never sched->events[..][cur_copy]: re-recording that slot
+            // event at the tail of the in-flight previous ubatch made the next GGML_TENSOR_FLAG_INPUT copy
+            // (event_synchronize on the same slot) block the host until that ubatch finished, which killed
+            // pipeline parallelism.
             if (input_backend != split_backend && input_backend->iface.event_wait != NULL &&
+                split_backend->iface.event_record != NULL &&
                 sched->events[split_backend_id][sched->cur_copy] != NULL &&
                 !(input->buffer != NULL && ggml_backend_buffer_is_host(input->buffer))) {
-                ggml_backend_event_record(sched->events[split_backend_id][sched->cur_copy], split_backend);
-                ggml_backend_event_wait(input_backend, sched->events[split_backend_id][sched->cur_copy]);
+                ggml_backend_event_t dst_ev = ggml_backend_sched_next_copy_event(sched, split_backend_id);
+                if (dst_ev != NULL) {
+                    ggml_backend_event_record(dst_ev, split_backend);
+                    ggml_backend_event_wait(input_backend, dst_ev);
+                }
             }
             // A host-resident split input (a graph input or a small CPU-resident
             // intermediate: `inp_pos`, `attn_inp_k_idxs`, ...) is re-copied on every split of a

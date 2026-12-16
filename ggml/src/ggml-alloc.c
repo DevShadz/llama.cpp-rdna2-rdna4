@@ -549,6 +549,27 @@ struct node_alloc {
     struct tensor_alloc src[GGML_MAX_SRC];
 };
 
+#define GGML_GALLOCR_MAX_CACHED_LAYOUTS 4
+
+struct ggml_gallocr_layout {
+    struct node_alloc * node_allocs; // [cap_nodes]
+    int n_nodes;
+    int cap_nodes;
+
+    struct leaf_alloc * leaf_allocs; // [cap_leafs]
+    int n_leafs;
+    int cap_leafs;
+
+    uint64_t fp;
+    uint64_t buft_fp;
+
+    // true when node_allocs/leaf_allocs describe a layout that the currently allocated buffers can
+    // actually hold.  Cleared when a reserve fails to allocate one of the buffers (or when another
+    // reserve grows and reallocates a buffer), because reusing stale offsets or chunk indices against
+    // resized/missing buffers would be invalid.
+    bool valid;
+};
+
 struct ggml_gallocr {
     ggml_backend_buffer_type_t * bufts; // [n_buffers]
     struct vbuffer ** buffers; // [n_buffers]
@@ -558,23 +579,9 @@ struct ggml_gallocr {
     struct ggml_hash_set hash_set;
     struct hash_node * hash_values; // [hash_set.size]
 
-    struct node_alloc * node_allocs; // [n_nodes]
-    int n_nodes;
-
-    // fingerprint of the graph the recorded layout (node_allocs/leaf_allocs) was computed for; see
-    // ggml_gallocr_graph_fp
-    uint64_t layout_fp;
-
-    struct leaf_alloc * leaf_allocs; // [n_leafs]
-    int n_leafs;
-
-    // true when node_allocs/leaf_allocs describe a layout that the currently allocated buffers can
-    // actually hold.  Cleared when a reserve fails to allocate one of the buffers, because the
-    // layout has already been rewritten for the (larger) new graph while some of the buffers are
-    // still the old size or gone entirely -- reusing it would point tensors outside their buffer
-    // (ggml_backend_tensor_alloc's bounds assert) or at a NULL vbuffer.  Whenever it is false,
-    // ggml_gallocr_needs_realloc() forces the next allocation to go through a fresh reserve.
-    bool layout_valid;
+    struct ggml_gallocr_layout layouts[GGML_GALLOCR_MAX_CACHED_LAYOUTS];
+    int active_layout;
+    int next_evict;
 };
 
 ggml_gallocr_t ggml_gallocr_new_n(ggml_backend_buffer_type_t * bufts, int n_bufs) {
@@ -656,8 +663,10 @@ void ggml_gallocr_free(ggml_gallocr_t galloc) {
     free(galloc->bufts);
     free(galloc->buffers);
     free(galloc->buf_tallocs);
-    free(galloc->node_allocs);
-    free(galloc->leaf_allocs);
+    for (int s = 0; s < GGML_GALLOCR_MAX_CACHED_LAYOUTS; s++) {
+        free(galloc->layouts[s].node_allocs);
+        free(galloc->layouts[s].leaf_allocs);
+    }
     free(galloc);
 }
 
@@ -676,6 +685,25 @@ static bool ggml_gallocr_is_allocated(ggml_gallocr_t galloc, struct ggml_tensor 
     return t->data != NULL // tensor data already set externally
         || t->buffer // tensor on external buffer (but not yet allocated)
         || ggml_gallocr_is_own(galloc, t); // tensor will be allocated by galloc
+}
+
+static int get_node_buffer_id(const int * node_buffer_ids, int i) {
+    return node_buffer_ids ? node_buffer_ids[i] : 0;
+}
+
+static uint64_t ggml_gallocr_buft_fp(
+        ggml_gallocr_t galloc, const struct ggml_cgraph * graph, const int * node_buffer_ids, const int * leaf_buffer_ids) {
+    uint64_t h = 1469598103934665603ull;
+    for (int i = 0; i < graph->n_nodes; i++) {
+        const uintptr_t p = (uintptr_t) galloc->bufts[get_node_buffer_id(node_buffer_ids, i)];
+        h = (h ^ (uint64_t) p) * 1099511628211ull;
+    }
+    for (int i = 0; i < graph->n_leafs; i++) {
+        const uintptr_t p = (uintptr_t) galloc->bufts[get_node_buffer_id(leaf_buffer_ids, i)];
+        h = (h ^ (uint64_t) p) * 1099511628211ull;
+    }
+    h = (h ^ ((uint64_t) graph->n_nodes << 32 | (uint32_t) graph->n_leafs)) * 1099511628211ull;
+    return h;
 }
 
 // FNV-1a over a per-tensor descriptor: a fingerprint of everything the linear-scan layout depends
@@ -699,9 +727,33 @@ static uint64_t ggml_gallocr_graph_fp(const struct ggml_cgraph * graph) {
 
         uint64_t v = (uint64_t) t->op;
         v = v*0x100000001b3ull ^ (uint64_t) t->type;
-        for (int d = 0; d < GGML_MAX_DIMS; ++d) {
-            v = v*0x100000001b3ull ^ (uint64_t) t->ne[d];
+        // NOTE: the exact shape (ne[]) is intentionally NOT hashed.  Tensors that shrink/grow within the
+        // reserved size_max (KV views and kq masks across prefill ubatches, where n_kv changes every ubatch)
+        // must reuse the plan without a mismatch, because a mismatch forces a full multi-device synchronize.
+        // ggml_gallocr_needs_realloc() enforces node_size <= size_max for every node, src and leaf, and the
+        // in-place mask below guards the one shape-dependent decision of the planner (in-place reuse).
+        uint64_t inplace_mask = 0;
+        if (i < graph->n_nodes && ggml_op_can_inplace(t->op)) {
+            const int n_src_inplace = t->op == GGML_OP_GLU ? 1 : GGML_MAX_SRC;
+            for (int j = 0; j < n_src_inplace; ++j) {
+                const struct ggml_tensor * src = t->src[j];
+                if (src == NULL) {
+                    continue;
+                }
+                // mirror ggml_gallocr_allocate_node: external data and outputs are never reused in place
+                const struct ggml_tensor * base = src->view_src != NULL ? src->view_src : src;
+                if (base->data != NULL) {
+                    continue;
+                }
+                if ((src->flags & GGML_TENSOR_FLAG_OUTPUT) || (base->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+                    continue;
+                }
+                if (ggml_are_same_layout(t, src)) {
+                    inplace_mask |= (1ull << j);
+                }
+            }
         }
+        v = v*0x100000001b3ull ^ inplace_mask;
         v = v*0x100000001b3ull ^ (uint64_t) (t->view_src != NULL);
         v = v*0x100000001b3ull ^ (uint64_t) (t->flags & flags_mask);
 
@@ -834,10 +886,6 @@ static void ggml_gallocr_free_node(ggml_gallocr_t galloc, struct ggml_tensor * n
 
     ggml_dyn_tallocr_free_bytes(alloc, hn->addr, size);
     hn->allocated = false;
-}
-
-static int get_node_buffer_id(const int * node_buffer_ids, int i) {
-    return node_buffer_ids ? node_buffer_ids[i] : 0;
 }
 
 static void ggml_gallocr_alloc_graph_impl(ggml_gallocr_t galloc, struct ggml_cgraph * graph, const int * node_buffer_ids, const int * leaf_buffer_ids) {
@@ -1007,20 +1055,50 @@ static bool ggml_gallocr_reserve_n_impl(
     // allocate in hash table
     ggml_gallocr_alloc_graph_impl(galloc, graph, node_buffer_ids, leaf_buffer_ids);
 
-    // the layout now describes this graph; note the failure case leaves it recorded too, which the
-    // caller must handle (a failed buffer allocation is reported through the return value)
-    galloc->layout_fp = ggml_gallocr_graph_fp(graph);
+    // pick a layout slot: reuse a matching entry, else fill an invalid slot, else evict round-robin
+    const uint64_t fp      = ggml_gallocr_graph_fp(graph);
+    const uint64_t buft_fp = ggml_gallocr_buft_fp(galloc, graph, node_buffer_ids, leaf_buffer_ids);
+    int s = -1;
+    for (int k = 0; k < GGML_GALLOCR_MAX_CACHED_LAYOUTS; k++) {
+        const struct ggml_gallocr_layout * lk = &galloc->layouts[k];
+        if (lk->valid && lk->fp == fp && lk->buft_fp == buft_fp &&
+            lk->n_nodes == graph->n_nodes && lk->n_leafs == graph->n_leafs) {
+            s = k;
+            break;
+        }
+    }
+    if (s < 0) {
+        for (int k = 0; k < GGML_GALLOCR_MAX_CACHED_LAYOUTS; k++) {
+            if (!galloc->layouts[k].valid) {
+                s = k;
+                break;
+            }
+        }
+    }
+    if (s < 0) {
+        s = galloc->next_evict;
+        if (s == galloc->active_layout) {
+            s = (s + 1) % GGML_GALLOCR_MAX_CACHED_LAYOUTS;
+        }
+        galloc->next_evict = (s + 1) % GGML_GALLOCR_MAX_CACHED_LAYOUTS;
+    }
+
+    struct ggml_gallocr_layout * lay = &galloc->layouts[s];
+    lay->fp      = fp;
+    lay->buft_fp = buft_fp;
+    galloc->active_layout = s;
 
     // set the node_allocs from the hash table
-    if (galloc->n_nodes < graph->n_nodes) {
-        free(galloc->node_allocs);
-        galloc->node_allocs = calloc(graph->n_nodes, sizeof(struct node_alloc));
-        GGML_ASSERT(galloc->node_allocs != NULL);
+    if (lay->cap_nodes < graph->n_nodes) {
+        free(lay->node_allocs);
+        lay->node_allocs = calloc(graph->n_nodes, sizeof(struct node_alloc));
+        GGML_ASSERT(lay->node_allocs != NULL);
+        lay->cap_nodes = graph->n_nodes;
     }
-    galloc->n_nodes = graph->n_nodes;
+    lay->n_nodes = graph->n_nodes;
     for (int i = 0; i < graph->n_nodes; i++) {
         struct ggml_tensor * node = graph->nodes[i];
-        struct node_alloc * node_alloc = &galloc->node_allocs[i];
+        struct node_alloc * node_alloc = &lay->node_allocs[i];
         if (node->view_src || node->data) {
             node_alloc->dst.buffer_id = -1;
             node_alloc->dst.addr = GGML_BUFFER_ADDRESS_INVALID;
@@ -1045,26 +1123,28 @@ static bool ggml_gallocr_reserve_n_impl(
             }
         }
     }
-    if (galloc->n_leafs < graph->n_leafs) {
-        free(galloc->leaf_allocs);
-        galloc->leaf_allocs = calloc(graph->n_leafs, sizeof(galloc->leaf_allocs[0]));
-        GGML_ASSERT(galloc->leaf_allocs != NULL);
+    if (lay->cap_leafs < graph->n_leafs) {
+        free(lay->leaf_allocs);
+        lay->leaf_allocs = calloc(graph->n_leafs, sizeof(lay->leaf_allocs[0]));
+        GGML_ASSERT(lay->leaf_allocs != NULL);
+        lay->cap_leafs = graph->n_leafs;
     }
-    galloc->n_leafs = graph->n_leafs;
+    lay->n_leafs = graph->n_leafs;
     for (int i = 0; i < graph->n_leafs; i++) {
         struct ggml_tensor * leaf = graph->leafs[i];
         struct hash_node * hn = ggml_gallocr_hash_get(galloc, leaf);
         if (leaf->view_src || leaf->data) {
-            galloc->leaf_allocs[i].leaf.buffer_id = -1;
-            galloc->leaf_allocs[i].leaf.addr = GGML_BUFFER_ADDRESS_INVALID;
-            galloc->leaf_allocs[i].leaf.size_max = 0;
+            lay->leaf_allocs[i].leaf.buffer_id = -1;
+            lay->leaf_allocs[i].leaf.addr = GGML_BUFFER_ADDRESS_INVALID;
+            lay->leaf_allocs[i].leaf.size_max = 0;
         } else {
-            galloc->leaf_allocs[i].leaf.buffer_id = hn->buffer_id;
-            galloc->leaf_allocs[i].leaf.addr = hn->addr;
-            galloc->leaf_allocs[i].leaf.size_max = ggml_backend_buft_get_alloc_size(galloc->bufts[hn->buffer_id], leaf);
+            lay->leaf_allocs[i].leaf.buffer_id = hn->buffer_id;
+            lay->leaf_allocs[i].leaf.addr = hn->addr;
+            lay->leaf_allocs[i].leaf.size_max = ggml_backend_buft_get_alloc_size(galloc->bufts[hn->buffer_id], leaf);
         }
     }
 
+    bool any_buffer_realloc = false;
     // reallocate buffers if needed
     for (int i = 0; i < galloc->n_buffers; i++) {
         // if the buffer type is used multiple times, we reuse the same buffer
@@ -1107,24 +1187,34 @@ static bool ggml_gallocr_reserve_n_impl(
                 // reallocate the buffers to fit the new layout; this moves the tensor addresses of the
                 // previous layout, so any work queued on the backends must have completed before calling
                 // this function in the case the buffers are grown
+                any_buffer_realloc = true;
                 ggml_vbuffer_free(galloc->buffers[i]);
                 galloc->buffers[i] = ggml_vbuffer_alloc(galloc->bufts[i], galloc->buf_tallocs[i], GGML_BACKEND_BUFFER_USAGE_COMPUTE);
                 if (galloc->buffers[i] == NULL) {
                     GGML_LOG_ERROR("%s: failed to allocate %s buffer of size %zu\n", __func__, ggml_backend_buft_name(galloc->bufts[i]), new_size);
-                    // the layout was rewritten for this (larger) graph above, but this buffer is now
-                    // gone and the not-yet-processed ones still have their old size; invalidate it so
-                    // that a later ggml_gallocr_alloc_graph() cannot hand a tensor an address that
-                    // does not even fit its buffer (or a NULL vbuffer) -- it must reserve again.
-                    galloc->layout_valid = false;
+                    // invalidate every cached layout so stale offsets/vbuffers cannot be reused
+                    for (int k = 0; k < GGML_GALLOCR_MAX_CACHED_LAYOUTS; k++) {
+                        galloc->layouts[k].valid = false;
+                    }
                     return false;
                 }
             }
         }
     }
 
+    if (any_buffer_realloc) {
+        // another layout cached before this buffer realloc may reference old chunk layouts
+        for (int k = 0; k < GGML_GALLOCR_MAX_CACHED_LAYOUTS; k++) {
+            if (k != s) {
+                galloc->layouts[k].valid = false;
+            }
+        }
+    }
+
     // the layout matches the buffers that are now allocated (for the no_alloc/probe path this is
-    // only true when nothing had to grow, which is what *buffers_grown reports)
-    galloc->layout_valid = !(buffers_grown != NULL && *buffers_grown);
+    // only true when nothing had to grow, which is what *buffers_grown reports; reserve_n_size calls
+    // with no_alloc=true and buffers_grown=NULL and must not leave an unallocated layout marked valid)
+    lay->valid = !(buffers_grown != NULL && *buffers_grown) && !(no_alloc && buffers_grown == NULL);
 
     return true;
 }
@@ -1180,7 +1270,9 @@ void ggml_gallocr_drop_buffers(ggml_gallocr_t galloc) {
         galloc->buffers[i] = NULL;
     }
     // force the next ggml_gallocr_alloc_graph() to re-reserve from the current graph
-    galloc->layout_valid = false;
+    for (int s = 0; s < GGML_GALLOCR_MAX_CACHED_LAYOUTS; s++) {
+        galloc->layouts[s].valid = false;
+    }
 }
 
 static void ggml_gallocr_init_tensor(ggml_gallocr_t galloc, struct ggml_tensor * tensor, struct tensor_alloc * tensor_alloc) {
@@ -1222,46 +1314,52 @@ static bool ggml_gallocr_node_needs_realloc(ggml_gallocr_t galloc, struct ggml_t
     return talloc->size_max >= node_size;
 }
 
-static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph * graph) {
-    if (!galloc->layout_valid) {
+static bool ggml_gallocr_layout_fits(
+        ggml_gallocr_t galloc, const struct ggml_gallocr_layout * lay, struct ggml_cgraph * graph,
+        uint64_t fp, bool check_buft_fp, uint64_t buft_fp) {
+    if (!lay->valid) {
 #ifndef NDEBUG
         GGML_LOG_DEBUG("%s: layout is not valid (a previous reserve failed)\n", __func__);
 #endif
-        return true;
+        return false;
     }
 
-    if (galloc->n_nodes != graph->n_nodes) {
+    if (lay->n_nodes != graph->n_nodes) {
 #ifndef NDEBUG
         GGML_LOG_DEBUG("%s: graph has different number of nodes\n", __func__);
 #endif
-        return true;
+        return false;
     }
 
-    if (galloc->n_leafs != graph->n_leafs) {
+    if (lay->n_leafs != graph->n_leafs) {
 #ifndef NDEBUG
         GGML_LOG_DEBUG("%s: graph has different number of leafs\n", __func__);
 #endif
-        return true;
+        return false;
     }
 
     // node_allocs/leaf_allocs are applied positionally, so the layout only holds for a graph with the
-    // same node order, ops, shapes and output/input markings (see ggml_gallocr_graph_fp)
-    if (galloc->layout_fp != ggml_gallocr_graph_fp(graph)) {
+    // same node order, ops, in-place eligibility and output/input markings (see ggml_gallocr_graph_fp)
+    if (lay->fp != fp) {
 #ifndef NDEBUG
         GGML_LOG_DEBUG("%s: graph topology changed (fingerprint mismatch)\n", __func__);
 #endif
-        return true;
+        return false;
+    }
+
+    if (check_buft_fp && lay->buft_fp != buft_fp) {
+        return false;
     }
 
     for (int i = 0; i < graph->n_nodes; i++) {
         struct ggml_tensor * node = graph->nodes[i];
-        struct node_alloc * node_alloc = &galloc->node_allocs[i];
+        struct node_alloc * node_alloc = &lay->node_allocs[i];
 
         if (!ggml_gallocr_node_needs_realloc(galloc, node, &node_alloc->dst)) {
 #ifndef NDEBUG
             GGML_LOG_DEBUG("%s: node %s is not valid\n", __func__, node->name);
 #endif
-            return true;
+            return false;
         }
 
         for (int j = 0; j < GGML_MAX_SRC; j++) {
@@ -1273,11 +1371,41 @@ static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph
 #ifndef NDEBUG
                 GGML_LOG_DEBUG("%s: src %d (%s) of node %s is not valid\n", __func__, j, src->name, node->name);
 #endif
-                return true;
+                return false;
             }
         }
     }
 
+    for (int i = 0; i < graph->n_leafs; i++) {
+        struct ggml_tensor * leaf = graph->leafs[i];
+        struct leaf_alloc * leaf_alloc = &lay->leaf_allocs[i];
+        if (!ggml_gallocr_node_needs_realloc(galloc, leaf, &leaf_alloc->leaf)) {
+#ifndef NDEBUG
+            GGML_LOG_DEBUG("%s: leaf %s is not valid\n", __func__, leaf->name);
+#endif
+            return false;
+        }
+    }
+
+    return true;
+}
+
+static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph * graph) {
+    return !ggml_gallocr_layout_fits(
+        galloc, &galloc->layouts[galloc->active_layout], graph, ggml_gallocr_graph_fp(graph), false, 0);
+}
+
+bool ggml_gallocr_try_switch_layout(
+        ggml_gallocr_t galloc, struct ggml_cgraph * graph,
+        const int * node_buffer_ids, const int * leaf_buffer_ids) {
+    const uint64_t fp      = ggml_gallocr_graph_fp(graph);
+    const uint64_t buft_fp = ggml_gallocr_buft_fp(galloc, graph, node_buffer_ids, leaf_buffer_ids);
+    for (int s = 0; s < GGML_GALLOCR_MAX_CACHED_LAYOUTS; s++) {
+        if (ggml_gallocr_layout_fits(galloc, &galloc->layouts[s], graph, fp, true, buft_fp)) {
+            galloc->active_layout = s;
+            return true;
+        }
+    }
     return false;
 }
 
@@ -1305,17 +1433,19 @@ bool ggml_gallocr_alloc_graph(ggml_gallocr_t galloc, struct ggml_cgraph * graph)
         }
     }
 
+    struct ggml_gallocr_layout * lay = &galloc->layouts[galloc->active_layout];
+
     // allocate the graph tensors from the previous assignments
     // leafs
     for (int i = 0; i < graph->n_leafs; i++) {
         struct ggml_tensor * leaf = graph->leafs[i];
-        struct leaf_alloc * leaf_alloc = &galloc->leaf_allocs[i];
+        struct leaf_alloc * leaf_alloc = &lay->leaf_allocs[i];
         ggml_gallocr_init_tensor(galloc, leaf, &leaf_alloc->leaf);
     }
     // nodes
     for (int i = 0; i < graph->n_nodes; i++) {
         struct ggml_tensor * node = graph->nodes[i];
-        struct node_alloc * node_alloc = &galloc->node_allocs[i];
+        struct node_alloc * node_alloc = &lay->node_allocs[i];
         for (int j = 0; j < GGML_MAX_SRC; j++) {
             struct ggml_tensor * src = node->src[j];
             if (src == NULL) {
