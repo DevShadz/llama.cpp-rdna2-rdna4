@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [string]$RocmPath = $env:ROCM_PATH,
+    [string]$RocmPath = $(if ($env:ROCM_PATH) { $env:ROCM_PATH } else { $env:HIP_PATH }),
     [string[]]$Archs = @("gfx1030", "gfx1031", "gfx1032", "gfx1200", "gfx1201", "gfx1200;gfx1032"),
     [int]$Jobs = 8,
     [string]$NinjaPath = "",
@@ -23,6 +23,27 @@ if (-not (Test-Path $ClangC) -or -not (Test-Path $ClangCxx)) {
     throw "HIP LLVM compilers not found under '$RocmNorm/lib/llvm/bin'."
 }
 
+if (-not (Get-Command rc.exe -ErrorAction SilentlyContinue) -or [string]::IsNullOrWhiteSpace($env:INCLUDE)) {
+    $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
+    if (Test-Path $vswhere) {
+        $vsInstall = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1
+        if ($vsInstall) {
+            $vsDevCmd = Join-Path $vsInstall "Common7\Tools\VsDevCmd.bat"
+            if (Test-Path $vsDevCmd) {
+                $envDump = & cmd.exe /d /s /c "`"$vsDevCmd`" -arch=amd64 -host_arch=amd64 -no_logo >nul && set"
+                foreach ($line in $envDump) {
+                    $eq = $line.IndexOf("=")
+                    if ($eq -gt 0) {
+                        $k = $line.Substring(0, $eq)
+                        $v = $line.Substring($eq + 1)
+                        [System.Environment]::SetEnvironmentVariable($k, $v, "Process")
+                    }
+                }
+            }
+        }
+    }
+}
+
 if ([string]::IsNullOrWhiteSpace($NinjaPath)) {
     $ninjaCmd = Get-Command ninja -ErrorAction SilentlyContinue
     if ($ninjaCmd) {
@@ -30,7 +51,7 @@ if ([string]::IsNullOrWhiteSpace($NinjaPath)) {
     } else {
         $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
         if (Test-Path $vswhere) {
-            $vsInstall = & $vswhere -latest -products * -property installationPath | Select-Object -First 1
+            $vsInstall = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1
             if ($vsInstall) {
                 $candidate = Join-Path $vsInstall "Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja\ninja.exe"
                 if (Test-Path $candidate) {
@@ -46,7 +67,8 @@ if ([string]::IsNullOrWhiteSpace($NinjaPath) -or -not (Test-Path $NinjaPath)) {
 }
 $NinjaNorm = (Resolve-Path $NinjaPath).Path -replace "\\", "/"
 
-$env:ROCM_PATH = $RocmNorm
+$OrigRocmPath = $env:ROCM_PATH
+$DeviceLibDir = "$RocmNorm/lib/llvm/amdgcn/bitcode"
 if (-not $BuildUiFromSource -and [string]::IsNullOrWhiteSpace($env:HF_UI_VERSION)) {
     $env:HF_UI_VERSION = "latest"
 }
@@ -117,8 +139,16 @@ foreach ($arch in $Archs) {
         $cmakeArgs += @("-DLLAMA_BUILD_UI=OFF", "-DLLAMA_USE_PREBUILT_UI=ON")
     }
 
+    $env:ROCM_PATH = $RocmNorm
     & cmake @cmakeArgs
-    if ($LASTEXITCODE -ne 0) {
+    $cfgExit = $LASTEXITCODE
+    if (Test-Path $DeviceLibDir) {
+        # AMD Clang on Windows locates <rocm>/lib/llvm/amdgcn/bitcode relative to clang++ when ROCM_PATH is unset.
+        Remove-Item Env:ROCM_PATH -ErrorAction SilentlyContinue
+    } else {
+        $env:ROCM_PATH = $OrigRocmPath
+    }
+    if ($cfgExit -ne 0) {
         throw "CMake configure failed for $tag"
     }
 
