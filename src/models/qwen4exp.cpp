@@ -3858,7 +3858,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
         res->add_fused_node({LLM_FUSED_OP_CONV_2D_DW, y, il});
 
         // [n_seq_tokens, hc_dim, n_seqs] -> [hc_dim, n_seq_tokens, n_seqs]
-        conv_out = ggml_cont(ctx0, ggml_transpose(ctx0, ggml_reshape_3d(ctx0, y, n_seq_tokens, hc_dim, n_seqs)));
+        // When n_seq_tokens == 1, [1, hc_dim, n_seqs] and [hc_dim, 1, n_seqs] have identical element layout.
+        if (n_seq_tokens == 1) {
+            conv_out = ggml_reshape_3d(ctx0, y, hc_dim, 1, n_seqs);
+        } else {
+            conv_out = ggml_cont(ctx0, ggml_transpose(ctx0, ggml_reshape_3d(ctx0, y, n_seq_tokens, hc_dim, n_seqs)));
+        }
     } else {
         for (int64_t k = 0; k < kern; ++k) {
             // tap k reads (kern-1-k)*dilation positions back

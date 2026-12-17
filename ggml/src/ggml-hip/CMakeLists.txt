@@ -162,6 +162,14 @@ endif()
 
 add_compile_definitions(GGML_USE_HIP)
 
+# RDNA4 32-element VDR4 MMVQ kernels (both host mmvq.cu K-split arithmetic and device vecdotq.cuh read these defines)
+target_compile_definitions(ggml-hip PRIVATE
+    GGML_HIP_RDNA4_Q5K_DENSE_VDR4
+    GGML_HIP_RDNA4_Q4K_MOE_VDR4
+    GGML_HIP_RDNA4_Q4K_DENSE_VDR4
+    GGML_HIP_RDNA4_Q6K_DENSE_VDR4
+)
+
 # GGML_USE_HIP must also be visible to the main libraries: src/llama-arch.cpp's
 # qwen4exp tensor-split gate reads it.  ggml_add_backend() only publishes the
 # GGML_USE_<backend> macro on the `ggml` target when GGML_BACKEND_DL is OFF, so

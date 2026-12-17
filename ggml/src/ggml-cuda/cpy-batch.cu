@@ -66,7 +66,7 @@ void cb_span(const ggml_tensor * t, uintptr_t & lo, uintptr_t & hi) {
 
 int ggml_cuda_cpy_batch(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, const int i) {
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
-    if (!cb_on() || !(GGML_CUDA_CC_IS_RDNA4(cc) || GGML_CUDA_CC_IS_RDNA3_0(cc))) return 0;
+    if (!cb_on() || !(GGML_CUDA_CC_IS_RDNA4(cc) || GGML_CUDA_CC_IS_RDNA3_0(cc) || GGML_CUDA_CC_IS_RDNA2(cc))) return 0;
     ggml_tensor * first = cgraph->nodes[i];
     if (!cb_member(first)) return 0;
     // the run: copies with the first one's layouts, possibly separated by no-op view nodes (consumed with the run)
