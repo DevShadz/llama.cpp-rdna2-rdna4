@@ -12505,7 +12505,11 @@ static void ggml_cuda_graph_update_executable(ggml_cuda_graph_instance & instanc
 static int ggml_cuda_graph_chunk_size() {
     static const int chunk_size = [] {
         const char * env = getenv("GGML_CUDA_GRAPH_CHUNK_SIZE");
+#ifdef GGML_USE_HIP
+        return env != nullptr ? atoi(env) : 0;
+#else
         return env != nullptr ? atoi(env) : 512;
+#endif
     }();
     return chunk_size;
 }

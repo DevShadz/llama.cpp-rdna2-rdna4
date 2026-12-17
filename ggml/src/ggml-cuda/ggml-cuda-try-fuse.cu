@@ -4558,7 +4558,7 @@ static int ggml_cuda_get_rows_batch_try_fuse(ggml_backend_cuda_context * ctx, co
     static const bool f32gb_rows = [] { const char * e = getenv("GGML_CUDA_GDN_FRONT_GB_ROWS"); return e == nullptr || atoi(e) != 0; }();
     int until = -1;
     const int  grb_cc = ggml_cuda_info().devices[ctx->device].cc;
-    const bool grb_arch = (GGML_CUDA_CC_IS_RDNA3_0(grb_cc) || GGML_CUDA_CC_IS_RDNA4(grb_cc)) && ctx->gdn_grb_rec.cont == nullptr;
+    const bool grb_arch = (GGML_CUDA_CC_IS_RDNA3_0(grb_cc) || GGML_CUDA_CC_IS_RDNA4(grb_cc) || GGML_CUDA_CC_IS_RDNA2(grb_cc)) && ctx->gdn_grb_rec.cont == nullptr;
     const int ci = !grb_arch ? -1 :
         ctx->gdn_merged_gb ? (q8gb_rows  ? ggml_cuda_gdn_conv_front_cont_after(cgraph, mem[n - 1], &until, true)  : -1) :
                              (f32gb_rows ? ggml_cuda_gdn_conv_front_cont_after(cgraph, mem[n - 1], &until, false) : -1);

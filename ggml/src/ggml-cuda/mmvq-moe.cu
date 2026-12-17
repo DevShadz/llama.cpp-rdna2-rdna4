@@ -458,7 +458,8 @@ void mul_mat_vec_q_moe_launch(
         static const int rpb_env = [] { const char * e = getenv("GGML_CUDA_MOE_RPB_SHORT"); return e ? atoi(e) : -1; }();
         if (rpb_env == 2 || rpb_env == 4 || rpb_env == 8) {
             rpb = rpb_env;
-        } else if (rpb_env != 0 && GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ggml_cuda_get_device()].cc)) {
+        } else if (rpb_env != 0 && (GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ggml_cuda_get_device()].cc) ||
+                                    GGML_CUDA_CC_IS_RDNA2(ggml_cuda_info().devices[ggml_cuda_get_device()].cc))) {
             rpb = 8;
         }
     }
@@ -472,7 +473,9 @@ void mul_mat_vec_q_moe_launch(
     const int n_groups = warp_size / (ggml_cuda_type_traits<type>::qi / get_vdr_mmvq(type, true));
     const int64_t nch = nchannels_dst + (fusion.shared_up != nullptr);
     if (wide_on && rpb == 2 && blocks_per_row_x >= 8 && n_groups > 0 && blocks_per_row_x % n_groups == 0 &&
-            GGML_CUDA_CC_IS_RDNA3_0(ggml_cuda_info().devices[dev].cc) &&
+            (GGML_CUDA_CC_IS_RDNA3_0(ggml_cuda_info().devices[dev].cc) ||
+             GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[dev].cc) ||
+             GGML_CUDA_CC_IS_RDNA2(ggml_cuda_info().devices[dev].cc)) &&
             ((int64_t) nrows_x + 3) / 4 * nch >= 32 * (int64_t) ggml_cuda_info().devices[dev].nsm) {
         rpb = 4;
     }

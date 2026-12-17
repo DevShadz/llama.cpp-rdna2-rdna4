@@ -339,7 +339,7 @@ static bool gdn_conv_check(const ggml_cgraph * cgraph, int i, ggml_cuda_gdn_conv
     // Same kernels, bit-identical.  GGML_CUDA_FUSE_GDN_CONV_VERIFY=0 turns it off.
     static const bool conv_verify = [] { const char * e = getenv("GGML_CUDA_FUSE_GDN_CONV_VERIFY"); return e == nullptr || atoi(e) != 0; }();
     const int  cc_verify = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
-    const bool verify_ok = conv_verify && T >= 1 && (GGML_CUDA_CC_IS_RDNA4(cc_verify) || GGML_CUDA_CC_IS_RDNA3_0(cc_verify));
+    const bool verify_ok = conv_verify && T >= 1 && (GGML_CUDA_CC_IS_RDNA4(cc_verify) || GGML_CUDA_CC_IS_RDNA3_0(cc_verify) || GGML_CUDA_CC_IS_RDNA2(cc_verify));
     if ((T < 256 && !verify_ok) || C % 256 != 0) return false;
     // The node after the CONCAT is its tail VIEW (the snapshot and plain forms), or the SSM_CONV itself: the rs_replay form
     // (build_conv_state_replay) builds the window as CONT(TRANSPOSE(GET_ROWS(history, rep_cols))), a contiguous [3, C] state,
@@ -1354,7 +1354,7 @@ bool ggml_cuda_gdn_conv_row_decide(ggml_backend_cuda_context & ctx, const ggml_c
             wi->second.cont <= g2_idx || wi->second.concat <= g2_idx) return fail(4);
     const int cont_idx = wi->second.cont;
     const int cc       = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
-    if (!GGML_CUDA_CC_IS_RDNA4(cc) && !GGML_CUDA_CC_IS_RDNA3_0(cc)) return fail(5);
+    if (!GGML_CUDA_CC_IS_RDNA4(cc) && !GGML_CUDA_CC_IS_RDNA3_0(cc) && !GGML_CUDA_CC_IS_RDNA2(cc)) return fail(5);
 
     // scope and addresses, all from the device tensors (-sm tensor: never from model constants)
     const ggml_tensor * cache = g1->src[0];
@@ -1493,7 +1493,7 @@ static int gdn_conv_front_gb_try(ggml_backend_cuda_context & ctx, const ggml_cgr
     why = 1;
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
     if (!gdn_front_gb_on() || !m.from_win || m.snap || m.T < 1 || m.T > 4 || m.C % 256 != 0 ||
-            (!GGML_CUDA_CC_IS_RDNA4(cc) && !GGML_CUDA_CC_IS_RDNA3_0(cc))) {
+            (!GGML_CUDA_CC_IS_RDNA4(cc) && !GGML_CUDA_CC_IS_RDNA3_0(cc) && !GGML_CUDA_CC_IS_RDNA2(cc))) {
         return 0;
     }
     why = 2;
@@ -1688,7 +1688,7 @@ static int gdn_conv_front_q8gb_try(ggml_backend_cuda_context & ctx, const ggml_c
     why = 6;
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
     if (!ctx.gdn_merged_gb || !gdn_front_q8gb_on() || !m.from_win || m.snap || m.T < 2 || m.T > 4 || m.C % 256 != 0 || na == nullptr ||
-            !(GGML_CUDA_CC_IS_RDNA3_0(cc) || GGML_CUDA_CC_IS_RDNA4(cc))) {
+            !(GGML_CUDA_CC_IS_RDNA3_0(cc) || GGML_CUDA_CC_IS_RDNA4(cc) || GGML_CUDA_CC_IS_RDNA2(cc))) {
         return 0;
     }
     why = 7;
