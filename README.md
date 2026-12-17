@@ -1,103 +1,125 @@
-# llama.cpp
-
-![llama.cpp](https://raw.githubusercontent.com/ggml-org/llama-brand/refs/heads/master/logo/svg/cover/llama-cpp/cover-llama-cpp-dark.svg)
+# llama.cpp-rdna2-rdna4
 
 <div align="center">
 
-<b>LLM inference in C/C++</b>
+**Windows ROCm / HIP Fork of `llama.cpp` Optimized for AMD RDNA2 & RDNA4 GPUs**
 
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://opensource.org/licenses/MIT)
-[![Release](https://img.shields.io/github/v/release/ggml-org/llama.cpp?color=brightgreen)](https://github.com/ggml-org/llama.cpp/releases?q=tag:v1)
-[![Nightly](https://img.shields.io/github/v/release/ggml-org/llama.cpp?label=nightly&filter=b*&color=orange)](https://github.com/ggml-org/llama.cpp/releases?q=b)
-[![Server](https://img.shields.io/github/actions/workflow/status/ggml-org/llama.cpp/server.yml?label=Server)](https://github.com/ggml-org/llama.cpp/actions/workflows/server.yml)
-[![Docker](https://img.shields.io/github/actions/workflow/status/ggml-org/llama.cpp/docker.yml?label=Docker)](https://github.com/ggml-org/llama.cpp/actions/workflows/docker.yml)
-[![Winget](https://img.shields.io/github/actions/workflow/status/ggml-org/llama.cpp/winget.yml?label=Winget)](https://github.com/ggml-org/llama.cpp/actions/workflows/winget.yml)
-
-[v1.0.0](https://huggingface.co/blog/ggml-org/llama-cpp-v1) / [ggml](https://github.com/ggml-org/ggml) / [ops](https://github.com/ggml-org/llama.cpp/blob/master/docs/ops.md) / [maintainer PRs](https://github.com/ggml-org/llama.cpp/pulls?q=is%3Apr%20is%3Aopen%20draft%3AFalse%20(author%3Asanmai%20OR%20author%3Argerganov%20OR%20author%3AKitaitiMakoto%20OR%20author%3Adanbev%20OR%20author%3Aaldehir%20OR%20author%3Amax-krasnyansky%20OR%20author%3ACISC%20OR%20author%3Aggerganov%20OR%20author%3Aam17an%20OR%20author%3Ajhen0409%20OR%20author%3Abartowski1182%20OR%20author%3Anikwen%20OR%20author%3Ahipudding%20OR%20author%3Aravi9%20OR%20author%3AServeurpersoCom%20OR%20author%3Athelittlefireman%20OR%20author%3Apwilkin%20OR%20author%3Areeselevine%20OR%20author%3Angxson%20OR%20author%3Ajeffbolznv%20OR%20author%3Amarty1885%20OR%20author%3A0cc4m%20OR%20author%3ATitaniumtown%20OR%20author%3Aangt%20OR%20author%3AIMbackK%20OR%20author%3Aarthw%20OR%20author%3AJohannesGaessler%20OR%20author%3AORippler%20OR%20author%3Aruixiang63%20OR%20author%3Axctan%20OR%20author%3AmasterFoad%20OR%20author%3Aallozaur%20OR%20author%3AAndreas-Krebbel%20OR%20author%3Ayomaytk%20OR%20author%3Aaendk%20OR%20author%3Awine99%20OR%20author%3Agaugarg-nv%20OR%20author%3Ataronaeo%20OR%20author%3Aforforever73%20OR%20author%3Achaxu01%20OR%20author%3Alhez%20OR%20author%3AAlekseiNikiforovIBM%20OR%20author%3Anetrunnereve%20OR%20author%3Afairydreaming%20OR%20author%3Aynankani%20OR%20author%3Aanujj%20OR%20author%3AAaronStGeorge%20OR%20author%3Aanavp-nvidia%20OR%20author%3AGeramy%20OR%20author%3Atboinovski1%20OR%20author%3Awanghqc)%20sort%3Aupdated-desc) / [dev stats](https://github.com/ggml-org/llama.cpp-dev) / [lib llama API](https://github.com/ggml-org/llama.cpp/issues/9289) / [llama-server REST API](https://github.com/ggml-org/llama.cpp/issues/9291)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 </div>
 
-## Description
+> **Fork lineage:** Based on [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) and [stew675/llama-cpp-rdna-boosts](https://github.com/stew675/llama-cpp-rdna-boosts) (`r545`, base commit `5c0a68813`), with additional RDNA2 (`gfx1030`/`gfx1031`/`gfx1032`), RDNA4 (`gfx1200`/`gfx1201`), multi-GPU Windows ROCm, and Qwen4 (`qwen4exp`) decode/prefill optimizations plus selected upstream fixes.
 
-The main goal of `llama.cpp` is to enable LLM (and MLLM) inference with minimal setup and state-of-the-art performance on a wide range of hardware - locally and in the cloud.
+---
 
-The `llama.cpp` project is built on top of the [ggml](https://github.com/ggml-org/ggml) library.
+## Key Optimizations in This Fork
 
-## Quick start
+### RDNA2 (`gfx1030` / `gfx1031` / `gfx1032`)
+- **RDNA2 MMQ Matrix / Integer-Dot Path (`v_dot4_i32_i8`):** Direct-Y activation loading, unpacked `Q4_K`/`Q5_K` tiles, and tuned 8-wave `J=64` MMQ configurations (`mmq-config-rdna2.cuh`, `mmq-vec-dot.cuh`, `mmq-load-tiles.cuh`).
+- **Custom RDNA2 FlashAttention (`fattn-rdna2.cuh`):** Dedicated wave32/DPP/permlane FlashAttention kernel utilizing `v_dot8` (`__builtin_amdgcn_sdot8`) and conflict-free LDS layouts for `F16`, `Q8_0`, `Q4_0`, and `Q4_1` KV caches.
+- **MoE & Decode Fusions:** Enabled `routed-compact` MoE MMQ for RDNA2 (`mmq.cu`), RDNA2 `vec4` GDN decode fast path (`gated_delta_net.cu`), RDNA2 QSA lightning-indexer acceleration (`lightning-indexer.cu`), and RDNA2 GDN/MoE decode fusions (`gdn-conv.cu`, `mmvq-moe.cu`).
 
-A few options to get `llama.cpp` installed on your machine:
+### RDNA4 (`gfx1200` / `gfx1201`)
+- **32-Element `VDR4` MMVQ Kernels:** Default-enabled `GGML_HIP_RDNA4_Q4K_DENSE_VDR4`, `GGML_HIP_RDNA4_Q5K_DENSE_VDR4`, `GGML_HIP_RDNA4_Q6K_DENSE_VDR4`, and `GGML_HIP_RDNA4_Q4K_MOE_VDR4` (`ggml/src/ggml-hip/CMakeLists.txt`).
+- **WMMA & Router Fusion:** RDNA4 WMMA Gated-Delta-Net enablement (`gated-delta-net-mma.cu`) and fused MoE router + top-k kernel (`GGML_CUDA_ROUTER_TOPK_RDNA4`, `topk-moe.cu`).
 
-```bash
-# curl
-curl -LsSf https://llama.app/install.sh | sh
+### Multi-GPU, Windows ROCm & Qwen4 (`qwen4exp`)
+- **Low-Overhead HIP Execution:** HIP single-graph capture support (`GGML_HIP_GRAPHS`), multi-layout `gallocr` graph cache (`ggml-alloc.c`), per-copy event ring, and `own_stream` async input ring (`ggml-cuda.cu`, `ggml-backend.cpp`).
+- **Qwen4 Architecture & PLE:** Adjacent QKV emissions, fused `beta_alpha` / `HC_COMBINE + HC_MIX` + shared-expert gate folding (`hc-mix.cu`), PLE decode reshape, direct BF16 PLE conv (`#34164`), and HC norm pinning to layer device (`#34461`).
+- **Selected Upstream Fixes & Tune-ups:** LLVM 21 GDN-MMA segfault fix (`#34354`), `n_expert_used == 1` `mm_ids_helper` specialization (`#34581`), contiguous `MUL_MAT_ID` expert tiles (`#34805`), zero-size async read guard (`#33709`), in-place op backend scheduling (`#33716`), and view-parent reuse in `ggml-alloc` (`#34030`).
 
-# powershell
-irm https://llama.app/install.ps1 | iex
+---
+
+## Pre-built Windows Release Packages
+
+Each release `.zip` is a portable x86-64 (AVX2 + FMA + F16C) build with embedded Llama Chat WebUI (`llama-server.exe`) and a per-architecture `ggml-hip.dll` (built individually to stay well under the Windows PE/COFF 2 GiB relocation limit):
+
+| Archive | Target Arch | Supported AMD GPUs |
+| :--- | :--- | :--- |
+| `llama-cpp-rdna2-rdna4-win-rocm-gfx1030.zip` | `gfx1030` | Radeon RX 6800 / 6800 XT / 6900 XT / 6950 XT / PRO W6800 (Navi 21) |
+| `llama-cpp-rdna2-rdna4-win-rocm-gfx1031.zip` | `gfx1031` | Radeon RX 6700 XT / 6750 XT / 6700 (Navi 22) |
+| `llama-cpp-rdna2-rdna4-win-rocm-gfx1032.zip` | `gfx1032` | Radeon RX 6600 / 6600 XT / 6650 XT / 6700S / 6800S (Navi 23) |
+| `llama-cpp-rdna2-rdna4-win-rocm-gfx1200.zip` | `gfx1200` | Radeon RX 9060 / 9060 XT (Navi 44) |
+| `llama-cpp-rdna2-rdna4-win-rocm-gfx1201.zip` | `gfx1201` | Radeon RX 9070 / 9070 XT (Navi 48) |
+| `llama-cpp-rdna2-rdna4-win-rocm-gfx1200-gfx1032.zip` | `gfx1200;gfx1032` | Dual-GPU combo (e.g., RX 9060 XT + RX 6700S) |
+
+---
+
+## Runtime Requirements (Windows)
+
+1. **CPU:** x86-64 processor with AVX2, FMA, and F16C support.
+2. **AMD ROCm / HIP Runtime:** Installed AMD HIP SDK / ROCm runtime on Windows with `amdhip64_7.dll`, `hipblas.dll`, and `rocblas.dll` reachable on `PATH` (for example, `$env:ROCM_PATH\bin`).
+3. **Compatible AMD Adrenalin / HIP Driver** matching your ROCm installation.
+
+---
+
+## Recommended Usage
+
+Add your ROCm `bin` directory to `PATH` before launching if it is not already in the system `PATH`:
+
+```powershell
+$env:PATH = "$env:ROCM_PATH\bin;$env:PATH"
 ```
 
-- Visit https://llama.app and follow the instructions
-- Run with Docker - see our [Docker documentation](docs/docker.md)
-- Download pre-built binaries from the [releases page](https://github.com/ggml-org/llama.cpp/releases)
-- Build from source by cloning this repository - check out [our build guide](docs/build.md)
+### Single-GPU or Dual-GPU Server (with WebUI)
 
-Once installed:
-
-```sh
-# Download and run a model directly from Hugging Face
-llama cli -hf ggml-org/Qwen3.5-0.8B-GGUF
-
-# Launch OpenAI-compatible API server
-llama serve -hf ggml-org/Qwen3.5-0.8B-GGUF
+```powershell
+# Launch OpenAI-compatible API + embedded Llama Chat WebUI
+.\llama-server.exe -m .\models\Qwen4-35B-A3B-UD-IQ4_XS.gguf -dev ROCm0,ROCm1 -sm layer -ts 75,25 -fit off -fa on -ctk q4_0 -ctv q4_0 --host 127.0.0.1 --port 8080
 ```
 
-<table align="center">
-    <tr>
-        <td align="center" width=50%>
-            <img width="1310" height="888" alt="VLM session with `llama cli`" src="https://github.com/user-attachments/assets/88726b48-1713-48aa-a525-95a02e78afc4" />
-            <i>VLM session with <b>llama cli</b></i>
-        </td>
-        <td align="center">
-            <img width="1392" height="958" alt="Llama Chat, the built-in chat app, against `llama serve` running Qwen 3.6" src="https://github.com/user-attachments/assets/b402f972-2e32-4def-8771-8d849f08cf2e" />
-            <i>Llama Chat, the built-in chat app, against <b>llama serve</b></i>
-        </td>
-    </tr>
-<table>
+### CLI & Benchmark
 
-## Documentation
+```powershell
+# Interactive / single completion
+.\llama-cli.exe -m .\models\model.gguf -dev ROCm0 -fa on -p "Explain wave32 DPP reductions on RDNA2."
 
-#### Tools
+# Benchmark without speculative decoding / MTP
+.\llama-bench.exe -m .\models\Qwen4-35B-A3B-UD-IQ4_XS.gguf -dev ROCm0/ROCm1 -sm layer -ts 75/25 -fa 1 -ctk q4_0 -ctv q4_0 -b 2048 -ub 256
+```
 
-- [cli](tools/cli/README.md)
-- [completion](tools/completion/README.md)
-- [server](tools/server/README.md)
-- [Text-to-speech (TTS) models](docs/multimodal/tts.md)
-- [GBNF grammars](grammars/README.md)
+---
 
-#### Development
+## Verified Benchmark Snapshot
 
-- [How to build](docs/build.md)
-- [Running on Docker](docs/docker.md)
-- [Build on Android](docs/android.md)
-- [Multi-GPU usage](docs/multi-gpu.md)
-- [Performance troubleshooting](docs/development/token_generation_performance_tips.md)
-- [GGML tips & tricks](https://github.com/ggml-org/llama.cpp/wiki/GGML-Tips-&-Tricks)
-- [XCFramework](docs/xcframework.md)
-- [Completions](docs/completions.md)
-- [Models](docs/models.md)
-- [Release process](docs/release.md)
+Measured on Windows (dual-GPU `-sm layer`, `-fa 1 -ctk q4_0 -ctv q4_0`, **no MTP / speculative decoding**), `Qwen4-35B-A3B-UD-IQ4_XS` (`ROCm0` = RX 9060 XT 16 GB via USB4, `ROCm1` = RX 6700S 8 GB via PCIe 4.0 x8):
 
-## Contributing
+- **Decode (`tg256`):** `~52–53 tok/s` (`~52.79–53.11 tok/s`) with fused hyper-connections + shared-expert folding (`~653` GPU kernel launches/token across both GPUs).
 
-- Contributors can open PRs
-- Collaborators will be invited based on contributions
-- Maintainers can push to branches in the `llama.cpp` repo and merge PRs into the `master` branch
-- Any help with managing issues, PRs and projects is very appreciated!
-- Read the [CONTRIBUTING.md](CONTRIBUTING.md) for more information
+---
 
-## Acknowledgements
+## Building from Source (Windows ROCm / HIP)
 
-- [yhirose/cpp-httplib](https://github.com/yhirose/cpp-httplib) - Single-header HTTP server, used by `llama-server` - MIT license
-- [google/wuffs](https://github.com/google/wuffs) - Single-file image format decoder, used by multimodal subsystem - Apache 2.0 or MIT license
-- [nlohmann/json](https://github.com/nlohmann/json) - Single-header JSON library, used by various tools/examples - MIT License
-- [mackron/miniaudio](https://github.com/mackron/miniaudio) - Single-header audio format decoder, used by multimodal subsystem - Public domain
-- [sheredom/subprocess.h](https://github.com/sheredom/subprocess.h) - Single-header process launching solution for C and C++ - Public domain
+Ensure `cmake`, `ninja`, and the AMD ROCm/HIP SDK (`$env:ROCM_PATH`) are installed, then run from the repository root:
+
+```powershell
+.\scripts\build-release-win-rocm.ps1
+```
+
+Or configure manually with relative paths:
+
+```powershell
+$rocm = $env:ROCM_PATH
+cmake -S . -B build-hip -G Ninja `
+  -DCMAKE_BUILD_TYPE=Release `
+  -DCMAKE_C_COMPILER="$rocm/lib/llvm/bin/clang.exe" `
+  -DCMAKE_CXX_COMPILER="$rocm/lib/llvm/bin/clang++.exe" `
+  -DCMAKE_PREFIX_PATH="$rocm" `
+  -DBUILD_SHARED_LIBS=ON `
+  -DGGML_HIP=ON `
+  -DGGML_HIP_NO_VMM=ON `
+  -DGGML_HIP_GRAPHS=ON `
+  -DGGML_NATIVE=OFF -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON `
+  -DGPU_TARGETS="gfx1200;gfx1032" `
+  -DLLAMA_USE_PREBUILT_UI=ON
+cmake --build build-hip -j 8
+```
+
+---
+
+## Upstream Documentation & Acknowledgements
+
+- Upstream `llama.cpp` repository: [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp)
+- RDNA optimization base: [stew675/llama-cpp-rdna-boosts](https://github.com/stew675/llama-cpp-rdna-boosts)
+- Upstream guides: [Build Guide](docs/build.md) | [Multi-GPU Usage](docs/multi-gpu.md) | [llama-server](tools/server/README.md) | [Performance Tips](docs/development/token_generation_performance_tips.md)
+- Licensed under the [MIT License](LICENSE).
