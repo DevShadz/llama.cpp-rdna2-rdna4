@@ -32,10 +32,23 @@
 
 ## Pre-built Windows Release Packages
 
-Each release `.zip` is a portable x86-64 (AVX2 + FMA + F16C) build with embedded Llama Chat WebUI (`llama-server.exe`) and a per-architecture `ggml-hip.dll` (built individually to stay well under the Windows PE/COFF 2 GiB relocation limit):
+Each release `.zip` is a portable x86-64 (AVX2 + FMA + F16C) build with embedded Llama Chat WebUI (`llama-server.exe`).
+
+### Unified All-Arch RDNA2 + RDNA4 Build (Recommended)
+`llama-cpp-rdna2-rdna4-win-rocm-all.zip` uses dynamic per-architecture HIP backend loading (`GGML_BACKEND_DL=ON` + `ggml-hip-arch.dll`) to stay well under the Windows PE/COFF 2 GiB relocation limit while covering **all 9 ROCm RDNA2 & RDNA4 architectures** in one download. At startup, `ggml.dll` probes visible GPUs via the tiny `ggml-hip-arch.dll` (~10 KB, no device code) and loads **only** the matching `ggml-hip-*.dll` plugin(s):
+
+- `ggml-hip-gfx1030.dll` — Navi 21 (RX 6800 / 6800 XT / 6900 XT / 6950 XT / PRO W6800)
+- `ggml-hip-gfx1031.dll` — Navi 22 (RX 6700 / 6700 XT / 6750 XT / 6800M)
+- `ggml-hip-gfx1032.dll` — Navi 23 (RX 6600 / 6600 XT / 6650 XT / 6700S / 6800S)
+- `ggml-hip-gfx1033-gfx1034-gfx1035-gfx1036.dll` — Van Gogh, Navi 24 (RX 6400 / 6500 XT), Rembrandt (680M / 660M), Raphael / Mendocino iGPUs
+- `ggml-hip-gfx1200.dll` — Navi 44 (RX 9060 / 9060 XT)
+- `ggml-hip-gfx1201.dll` — Navi 48 (RX 9070 / 9070 XT / RX 9070 GRE / Radeon AI PRO R9700)
+
+### Individual Per-Architecture Packages
 
 | Archive | Target Arch | Supported AMD GPUs |
 | :--- | :--- | :--- |
+| `llama-cpp-rdna2-rdna4-win-rocm-all.zip` | **All RDNA2 + RDNA4** | `gfx1030`–`gfx1036`, `gfx1200`–`gfx1201` (dynamic plugin loader) |
 | `llama-cpp-rdna2-rdna4-win-rocm-gfx1030.zip` | `gfx1030` | Radeon RX 6800 / 6800 XT / 6900 XT / 6950 XT / PRO W6800 (Navi 21) |
 | `llama-cpp-rdna2-rdna4-win-rocm-gfx1031.zip` | `gfx1031` | Radeon RX 6700 XT / 6750 XT / 6700 (Navi 22) |
 | `llama-cpp-rdna2-rdna4-win-rocm-gfx1032.zip` | `gfx1032` | Radeon RX 6600 / 6600 XT / 6650 XT / 6700S / 6800S (Navi 23) |
@@ -93,7 +106,11 @@ Measured on Windows (dual-GPU `-sm layer`, `-fa 1 -ctk q4_0 -ctv q4_0`, **no MTP
 Ensure `cmake`, `ninja`, and the AMD ROCm/HIP SDK (`$env:ROCM_PATH`) are installed, then run from the repository root:
 
 ```powershell
+# Individual per-architecture packages
 .\scripts\build-release-win-rocm.ps1
+
+# Unified all-RDNA2 + all-RDNA4 dynamic-backend package (GGML_BACKEND_DL=ON)
+.\scripts\build-release-win-rocm.ps1 -UnifiedAllArch
 ```
 
 Or configure manually with relative paths:

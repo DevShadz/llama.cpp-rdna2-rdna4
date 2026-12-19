@@ -591,7 +591,6 @@ static ggml_backend_reg_t ggml_backend_load_best(const char * name, bool silent,
 // case the caller keeps upstream's probe-by-score behaviour.
 static std::vector<std::string> ggml_backend_visible_arches(const std::vector<fs::path> & search_paths) {
     std::vector<std::string> arches;
-#if !defined(_WIN32)
     dl_handle_ptr handle;
     for (const auto & search_path : search_paths) {
         std::error_code ec;
@@ -634,7 +633,6 @@ static std::vector<std::string> ggml_backend_visible_arches(const std::vector<fs
         }
         pos = space + 1;
     }
-#endif
     return arches;
 }
 
@@ -731,7 +729,26 @@ static void ggml_backend_load_all_variants(const char * name, bool silent, const
         }
     }
     std::sort(variants.begin(), variants.end());
-    variants.erase(std::unique(variants.begin(), variants.end()), variants.end());
+    std::vector<fs::path> deduped;
+    deduped.reserve(variants.size());
+    for (const auto & v : variants) {
+        bool dup = false;
+        for (const auto & kept : deduped) {
+            std::error_code eq_ec;
+            if (fs::equivalent(v, kept, eq_ec) && !eq_ec) {
+                dup = true;
+                break;
+            }
+            if (eq_ec && v == kept) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) {
+            deduped.push_back(v);
+        }
+    }
+    variants = std::move(deduped);
 
     // r401: with the arch probe available, open ONLY the libraries for the architectures this process can
     // actually use -- a candidate is never opened "to find out".  That matters for a HIP backend library:

@@ -149,11 +149,12 @@ endif()
 # architectures are visible and then opens ONLY `libggml-hip-<arch>.so` for those -- never a candidate
 # "to find out".  Built only when the backends are dynamic libraries, which is the only configuration
 # that has variants to choose between.
-if (GGML_BACKEND_DL AND NOT CXX_IS_HIPCC)
+if (GGML_BACKEND_DL AND (WIN32 OR NOT CXX_IS_HIPCC))
     add_library(ggml-hip-arch SHARED arch-probe.cpp)
     target_link_libraries(ggml-hip-arch PRIVATE hip::host)
     set_target_properties(ggml-hip-arch PROPERTIES
         LIBRARY_OUTPUT_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}
+        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}
         OUTPUT_NAME ggml-hip-arch)
 endif()
 

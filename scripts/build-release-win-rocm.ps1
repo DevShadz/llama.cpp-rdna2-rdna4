@@ -4,11 +4,16 @@ param(
     [string[]]$Archs = @("gfx1030", "gfx1031", "gfx1032", "gfx1200", "gfx1201", "gfx1200;gfx1032"),
     [int]$Jobs = 8,
     [string]$NinjaPath = "",
+    [switch]$UnifiedAllArch,
     [switch]$BuildUiFromSource,
     [switch]$SkipPackaging
 )
 
 $ErrorActionPreference = "Stop"
+
+if ($UnifiedAllArch) {
+    $Archs = @("gfx1030", "gfx1031", "gfx1032", "gfx1033;gfx1034;gfx1035;gfx1036", "gfx1200", "gfx1201")
+}
 
 if ([string]::IsNullOrWhiteSpace($RocmPath)) {
     throw "ROCM_PATH is not set. Pass -RocmPath or set `$env:ROCM_PATH before running this script."
@@ -99,13 +104,16 @@ $CoreTargets = @(
     "llama-gguf-split",
     "llama-app"
 )
+if ($UnifiedAllArch) {
+    $CoreTargets += "ggml-hip-arch"
+}
 
 $PrimaryArch = $Archs[0]
-$PrimaryBuildDir = Join-Path $RepoRoot ("build-rel-" + (Get-ArchTag $PrimaryArch))
+$PrimaryBuildDir = Join-Path $RepoRoot ("build-rel-" + $(if ($UnifiedAllArch) { "dl-" } else { "" }) + (Get-ArchTag $PrimaryArch))
 
 foreach ($arch in $Archs) {
     $tag = Get-ArchTag $arch
-    $buildDir = Join-Path $RepoRoot ("build-rel-" + $tag)
+    $buildDir = Join-Path $RepoRoot ("build-rel-" + $(if ($UnifiedAllArch) { "dl-" } else { "" }) + $tag)
 
     Write-Host "=== Configuring $tag ($arch) ==="
     $cmakeArgs = @(
@@ -132,6 +140,10 @@ foreach ($arch in $Archs) {
         "-DLLAMA_BUILD_EXAMPLES=OFF",
         "-DLLAMA_BUILD_MTMD=OFF"
     )
+
+    if ($UnifiedAllArch) {
+        $cmakeArgs += "-DGGML_BACKEND_DL=ON"
+    }
 
     if ($BuildUiFromSource) {
         $cmakeArgs += @("-DLLAMA_BUILD_UI=ON", "-DLLAMA_USE_PREBUILT_UI=OFF")
@@ -191,16 +203,14 @@ if (-not $SkipPackaging) {
         "llama-fit-params-impl.dll"
     )
 
-    $SumLines = @()
-    foreach ($arch in $Archs) {
-        $tag = Get-ArchTag $arch
-        $stageDir = Join-Path $ReleaseDir ("stage-" + $tag)
+    if ($UnifiedAllArch) {
+        $stageDir = Join-Path $ReleaseDir "stage-all"
         if (Test-Path $stageDir) {
             Remove-Item -Recurse -Force $stageDir
         }
         New-Item -ItemType Directory -Path $stageDir | Out-Null
 
-        foreach ($f in $CommonFiles) {
+        foreach ($f in ($CommonFiles + "ggml-hip-arch.dll")) {
             $src = Join-Path $PrimaryBin $f
             if (-not (Test-Path $src)) {
                 throw "Missing required release binary: $src"
@@ -208,15 +218,19 @@ if (-not $SkipPackaging) {
             Copy-Item $src (Join-Path $stageDir $f) -Force
         }
 
-        $hipDll = Join-Path (Join-Path $RepoRoot ("build-rel-" + $tag)) "bin\ggml-hip.dll"
-        if (-not (Test-Path $hipDll)) {
-            throw "Missing arch ggml-hip.dll: $hipDll"
+        foreach ($arch in $Archs) {
+            $tag = Get-ArchTag $arch
+            $hipDll = Join-Path (Join-Path $RepoRoot ("build-rel-dl-" + $tag)) "bin\ggml-hip.dll"
+            if (-not (Test-Path $hipDll)) {
+                throw "Missing arch plugin ggml-hip.dll: $hipDll"
+            }
+            Copy-Item $hipDll (Join-Path $stageDir "ggml-hip-$tag.dll") -Force
         }
-        Copy-Item $hipDll (Join-Path $stageDir "ggml-hip.dll") -Force
+
         Copy-Item (Join-Path $RepoRoot "README.md") (Join-Path $stageDir "README.md") -Force
         Copy-Item (Join-Path $RepoRoot "LICENSE") (Join-Path $stageDir "LICENSE") -Force
 
-        $zipName = "llama-cpp-rdna2-rdna4-win-rocm-$tag.zip"
+        $zipName = "llama-cpp-rdna2-rdna4-win-rocm-all.zip"
         $zipPath = Join-Path $ReleaseDir $zipName
         if (Test-Path $zipPath) {
             Remove-Item -Force $zipPath
@@ -230,10 +244,54 @@ if (-not $SkipPackaging) {
 
         Remove-Item -Recurse -Force $stageDir
         $hash = (Get-FileHash -Algorithm SHA256 $zipPath).Hash.ToLowerInvariant()
-        $SumLines += "$hash  $zipName"
-    }
+        $SumPath = Join-Path $ReleaseDir "SHA256SUMS.txt"
+        "$hash  $zipName" | Set-Content -Encoding Ascii $SumPath
+        Write-Host "Unified release archive and SHA256SUMS.txt written to $ReleaseDir"
+    } else {
+        $SumLines = @()
+        foreach ($arch in $Archs) {
+            $tag = Get-ArchTag $arch
+            $stageDir = Join-Path $ReleaseDir ("stage-" + $tag)
+            if (Test-Path $stageDir) {
+                Remove-Item -Recurse -Force $stageDir
+            }
+            New-Item -ItemType Directory -Path $stageDir | Out-Null
 
-    $SumPath = Join-Path $ReleaseDir "SHA256SUMS.txt"
-    $SumLines | Set-Content -Encoding Ascii $SumPath
-    Write-Host "Release archives and SHA256SUMS.txt written to $ReleaseDir"
+            foreach ($f in $CommonFiles) {
+                $src = Join-Path $PrimaryBin $f
+                if (-not (Test-Path $src)) {
+                    throw "Missing required release binary: $src"
+                }
+                Copy-Item $src (Join-Path $stageDir $f) -Force
+            }
+
+            $hipDll = Join-Path (Join-Path $RepoRoot ("build-rel-" + $tag)) "bin\ggml-hip.dll"
+            if (-not (Test-Path $hipDll)) {
+                throw "Missing arch ggml-hip.dll: $hipDll"
+            }
+            Copy-Item $hipDll (Join-Path $stageDir "ggml-hip.dll") -Force
+            Copy-Item (Join-Path $RepoRoot "README.md") (Join-Path $stageDir "README.md") -Force
+            Copy-Item (Join-Path $RepoRoot "LICENSE") (Join-Path $stageDir "LICENSE") -Force
+
+            $zipName = "llama-cpp-rdna2-rdna4-win-rocm-$tag.zip"
+            $zipPath = Join-Path $ReleaseDir $zipName
+            if (Test-Path $zipPath) {
+                Remove-Item -Force $zipPath
+            }
+
+            Write-Host "=== Packaging $zipName ==="
+            & tar.exe -a -c -f $zipPath -C $stageDir .
+            if ($LASTEXITCODE -ne 0) {
+                throw "Failed to create archive $zipPath"
+            }
+
+            Remove-Item -Recurse -Force $stageDir
+            $hash = (Get-FileHash -Algorithm SHA256 $zipPath).Hash.ToLowerInvariant()
+            $SumLines += "$hash  $zipName"
+        }
+
+        $SumPath = Join-Path $ReleaseDir "SHA256SUMS.txt"
+        $SumLines | Set-Content -Encoding Ascii $SumPath
+        Write-Host "Release archives and SHA256SUMS.txt written to $ReleaseDir"
+    }
 }
