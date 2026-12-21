@@ -465,7 +465,7 @@ static gdn_path select_gdn_mma_path(int device, const ggml_cuda_gdn_mma_args<T> 
         if (a.n_tokens < 2048) {
             return gdn_path::ar;
         }
-        return init<16, 64>(device) ? gdn_path::slice64 : gdn_path::ar;
+        return init<T, 16, 64>(device) ? gdn_path::slice64 : gdn_path::ar;
     }
     if (GGML_CUDA_CC_IS_CDNA(info.cc)) {
         if (!amd_mfma_available(info.cc)) {
