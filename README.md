@@ -8,7 +8,7 @@
 
 </div>
 
-> **Fork lineage:** Based on [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) and [stew675/llama-cpp-rdna-boosts](https://github.com/stew675/llama-cpp-rdna-boosts) (`r545`, base commit `5c0a68813`), with additional RDNA2 (`gfx1030`/`gfx1031`/`gfx1032`), RDNA4 (`gfx1200`/`gfx1201`), multi-GPU Windows ROCm, and Qwen4 (`qwen4exp`) decode/prefill optimizations plus selected upstream fixes.
+> **Fork lineage:** Based on [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) (`6a72ead81` + selected Dec 21 ports) and [stew675/llama-cpp-rdna-boosts](https://github.com/stew675/llama-cpp-rdna-boosts) (`r583`, base commit `a6cfdf590`), with additional RDNA2 (`gfx1030`/`gfx1031`/`gfx1032`), RDNA4 (`gfx1200`/`gfx1201`), multi-GPU Windows ROCm, and Qwen4 (`qwen4exp`) decode/prefill optimizations plus selected upstream fixes.
 
 ---
 
@@ -25,8 +25,8 @@
 
 ### Multi-GPU, Windows ROCm & Qwen4 (`qwen4exp`)
 - **Low-Overhead HIP Execution:** HIP single-graph capture support (`GGML_HIP_GRAPHS`), multi-layout `gallocr` graph cache (`ggml-alloc.c`), per-copy event ring, and `own_stream` async input ring (`ggml-cuda.cu`, `ggml-backend.cpp`).
-- **Qwen4 Architecture & PLE:** Adjacent QKV emissions, fused `beta_alpha` / `HC_COMBINE + HC_MIX` + shared-expert gate folding (`hc-mix.cu`), PLE decode reshape, direct BF16 PLE conv (`#34164`), and HC norm pinning to layer device (`#34461`).
-- **Selected Upstream Fixes & Tune-ups:** LLVM 21 GDN-MMA segfault fix (`#34354`), `n_expert_used == 1` `mm_ids_helper` specialization (`#34581`), contiguous `MUL_MAT_ID` expert tiles (`#34805`), zero-size async read guard (`#33709`), in-place op backend scheduling (`#33716`), and view-parent reuse in `ggml-alloc` (`#34030`).
+- **Qwen4 Architecture & PLE:** Adjacent QKV emissions, fused `beta_alpha` / `HC_COMBINE + HC_MIX` + shared-expert gate folding (`hc-mix.cu`), and `r583`'s `ple-conv.cu` fused PLE conv.
+- **Selected Post-`6a72ead81` Upstream Ports:** Small-K `mul_mat` path (`#35314`), unified internal-ops runtime/version handling (`#35378`), and redundant DFlash2 copy/repeat removal (`#35371`). (Earlier fixes such as `#34354`, `#34581`, `#33709`, `#33716`, `#34030`, `#34805`, `#34461`, and `#34164` are already integrated in `r583`.)
 
 ---
 
