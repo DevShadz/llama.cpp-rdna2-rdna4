@@ -1042,6 +1042,7 @@ static void mul_mat_vec_f_cuda_switch_ncols_dst(
 
     if (ncols_dst > MMVF_MAX_BATCH_SIZE_FLAT ||
             (ncols_dst > MMVF_MAX_BATCH_SIZE && GGML_CUDA_CC_IS_RDNA2(ggml_cuda_info().devices[ggml_cuda_get_device()].cc))) {
+        const int64_t dst_elem_size = (int64_t) ggml_type_size(type_dst);
         const int64_t n_full = ncols_dst / MMVF_MAX_BATCH_SIZE;
         const int64_t rem    = ncols_dst % MMVF_MAX_BATCH_SIZE;
         if (nsamples_dst == 1 && n_full <= 65535) {
@@ -1049,26 +1050,26 @@ static void mul_mat_vec_f_cuda_switch_ncols_dst(
                 (x, y, ids, fusion, dst, ncols, nrows, stride_row, stride_col_y, stride_col_dst,
                  nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y,
                  stride_channel_dst, nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst,
-                 n_full, ids_stride, stream);
+                 n_full, ids_stride, stream, type_dst);
             if (rem > 0) {
                 const int64_t col_off = n_full * MMVF_MAX_BATCH_SIZE;
                 mul_mat_vec_f_cuda_switch_ncols_dst<T, type_acc, T_y>
-                    (x, y + col_off * stride_col_y, ids, fusion, dst + col_off * stride_col_dst,
+                    (x, y + col_off * stride_col_y, ids, fusion, (char *) dst + col_off * stride_col_dst * dst_elem_size,
                      ncols, nrows, rem, stride_row, stride_col_y, stride_col_dst,
                      nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y,
                      stride_channel_dst, nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst,
-                     ids_stride, stream);
+                     ids_stride, stream, type_dst);
             }
             return;
         }
         for (int64_t col = 0; col < ncols_dst; col += MMVF_MAX_BATCH_SIZE) {
             const int64_t cur_cols = std::min<int64_t>(MMVF_MAX_BATCH_SIZE, ncols_dst - col);
             mul_mat_vec_f_cuda_switch_ncols_dst<T, type_acc, T_y>
-                (x, y + col * stride_col_y, ids, fusion, dst + col * stride_col_dst,
+                (x, y + col * stride_col_y, ids, fusion, (char *) dst + col * stride_col_dst * dst_elem_size,
                  ncols, nrows, cur_cols, stride_row, stride_col_y, stride_col_dst,
                  nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y,
                  stride_channel_dst, nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst,
-                 ids_stride, stream);
+                 ids_stride, stream, type_dst);
         }
         return;
     }

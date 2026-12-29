@@ -492,7 +492,7 @@
                 prev = ggml_cuda_shfl(prev, 0, 32);
                 if (prev + rows_valid == QK8_1) {
                     __threadfence();
-                    const float xi = GGML_CUDA_NT_LOAD(&dst_ptr[g*QK8_1 + threadIdx.x]);
+                    const float xi = GGML_CUDA_NT_LOAD(&((const float *) dst_ptr)[g*QK8_1 + threadIdx.x]);
                     float amax = fabsf(xi);
                     amax = warp_reduce_max<QK8_1>(amax);
                     const float  d = amax / 127.0f;

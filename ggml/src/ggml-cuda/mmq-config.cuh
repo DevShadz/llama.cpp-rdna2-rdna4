@@ -367,7 +367,7 @@ struct mmq_args {
 static size_t mmq_get_nbytes_shared(const ggml_cuda_mmq_config & config, const int cc) {
     const size_t nbs_ids = config.J*sizeof(int);
     const size_t nbs_x = ggml_cuda_mmq_get_nbytes_shared_x(config, cc);
-    if (GGML_CUDA_CC_IS_RDNA2(cc) && !config.use_mma_data_layout(cc) && ggml_cuda_mmq_rdna2_direct_y(config.type)) {
+    if (GGML_CUDA_CC_IS_RDNA2(cc) && !config.use_mma(cc) && ggml_cuda_mmq_rdna2_direct_y(config.type)) {
         return nbs_ids + nbs_x;
     }
     const size_t nbs_y = config.J * (sizeof(block_q8_1_mmq));

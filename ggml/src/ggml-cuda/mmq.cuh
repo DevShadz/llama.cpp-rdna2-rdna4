@@ -271,7 +271,7 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
     constexpr ggml_cuda_mmq_vec_dot_t    vec_dot    = ggml_cuda_mmq_get_vec_dot<type, J, fallback, prec_src1>();
 
 #if defined(RDNA2)
-    constexpr bool rdna2_direct_y = !ggml_cuda_mmq_get_config(type, J, fallback, prec_src1).use_mma_data_layout() &&
+    constexpr bool rdna2_direct_y = !ggml_cuda_mmq_get_config(type, J, fallback, prec_src1).use_mma() &&
                                     ggml_cuda_mmq_rdna2_direct_y(type);
 #else
     constexpr bool rdna2_direct_y = false;

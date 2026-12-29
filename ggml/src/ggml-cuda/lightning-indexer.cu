@@ -1158,6 +1158,9 @@ __global__ __launch_bounds__(W*32) void qsa_indexer_gfx12_pack(
     }
 #else
     GGML_UNUSED_VARS(q,k,w,mask,dst,s);
+    NO_DEVICE_CODE;
+#endif
+}
 
 template <typename K>
 __global__ __launch_bounds__(256) void qsa_indexer_fdot2_rdna2(
