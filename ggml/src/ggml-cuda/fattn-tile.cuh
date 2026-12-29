@@ -623,6 +623,10 @@ static __device__ __forceinline__ void flash_attn_tile_rescale_VKQ(T_acc * const
 #define GGML_CUDA_FATTN_TILE_Q_GLOBAL 0
 #endif // defined(GGML_USE_HIP) && defined(RDNA2)
 
+static constexpr __host__ __device__ bool ggml_cuda_fattn_tile_use_q_global(const int DKQ, const int ncols) {
+    return (DKQ <= 128 && ncols >= 64) || (DKQ == 256 && ncols >= 32);
+}
+
 #ifdef GGML_USE_HIP
 // The sparse launch pins ncols1 == 1, so the ncols2 parameter is the total number of Q columns per block.
 // Upstream `9eb67f8fe` (#32741) enables the sparse tile arm on GCN, CDNA and RDNA1-4: the dispatch is
@@ -699,7 +703,7 @@ static __device__ __forceinline__ void flash_attn_tile_iter_KQ(
     // through the LDS, which the K reads already saturate (RDNA2: removing them measured +30% on the
     // 512-column kernel). Narrow kernels keep the original loop over Q_tmp: they are bound by
     // streaming K/V and the extra cached reads cost them more than the LDS reads did.
-    constexpr bool q_global = GGML_CUDA_FATTN_TILE_Q_GLOBAL && DKQ <= 256 && ncols1*ncols2 >= 64;
+    constexpr bool q_global = GGML_CUDA_FATTN_TILE_Q_GLOBAL && ggml_cuda_fattn_tile_use_q_global(DKQ, ncols1*ncols2);
     if constexpr (q_global) {
         constexpr int nsteps = (nbatch_K/2) / cpy_ne;
         constexpr int nrows  = nbatch_fa/(np*warp_size);
@@ -937,7 +941,7 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
             }
         }
 
-        KQ_max_new[jc0] = warp_reduce_max<warp_size>(KQ_max_new[jc0]);
+        KQ_max_new[jc0] = warp_reduce_max<warp_size, 1, false>(KQ_max_new[jc0]);
     }
 
     if constexpr (np == 1) {
@@ -950,7 +954,7 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
         }
         __syncthreads();
         KQ_max_new[0] = KQ_max_new_shared[(threadIdx.y & ~(np-1)) + threadIdx.x % np];
-        KQ_max_new[0] = warp_reduce_max<np>(KQ_max_new[0]);
+        KQ_max_new[0] = warp_reduce_max<np, 1, false>(KQ_max_new[0]);
     }
     (void) 0; // Workaround for nvcc <= 12.6 bug: a discarded if constexpr branch drops a #pragma unroll immediately afterwards.
 
@@ -1238,7 +1242,11 @@ static __global__ void flash_attn_tile(
 
 #if !defined(GCN) && !defined(CDNA) && !defined(RDNA2) && !defined(RDNA3) && !defined(RDNA4)
     if constexpr (use_sparse) {
+#if defined(GGML_USE_HIP)
+        __builtin_trap();
+#else
         NO_DEVICE_CODE;
+#endif
         return;
     }
 #endif // !defined(GCN) && !defined(CDNA) && !defined(RDNA2) && !defined(RDNA3) && !defined(RDNA4)
@@ -1255,7 +1263,11 @@ static __global__ void flash_attn_tile(
                   s21, s22, s23,
                   ne31, ne32, ne33,
                   s31, s32, s33);
+#if defined(GGML_USE_HIP)
+        __builtin_trap();
+#else
         NO_DEVICE_CODE;
+#endif
         return;
     }
 
@@ -1340,7 +1352,7 @@ static __global__ void flash_attn_tile(
     constexpr bool use_bf16 = ggml_cuda_fattn_tile_use_bf16<type_K, type_V>();
     // Wide kernels with Q from global (q_global) leave Q_tmp unused: keep a 2-element stub so the
     // LDS that K/V/KQ need is not taken by Q (RDNA2 has 64 KB LDS per WGP).
-    constexpr int Q_tmp_count   = (GGML_CUDA_FATTN_TILE_Q_GLOBAL && DKQ <= 256 && ncols >= 64) ? 2 : ncols*DKQ/2;
+    constexpr int Q_tmp_count   = (GGML_CUDA_FATTN_TILE_Q_GLOBAL && ggml_cuda_fattn_tile_use_q_global(DKQ, ncols)) ? 2 : ncols*DKQ/2;
     constexpr int KV_tmp_stride = nbatch_K/2 + cpy_ne;
     constexpr int KV_tmp_count  = nbatch_fa*KV_tmp_stride + DVp-DV;
     constexpr int KQ_count      = ncols*nbatch_fa;
@@ -1380,7 +1392,7 @@ static __global__ void flash_attn_tile(
     // Q comes pre-converted from Q_h2 (see launch_fattn) for the wide kernels, where the reads amortize
     // over many columns and the LDS traffic they replace is the limiter. The narrow decode kernels are
     // bound by streaming K/V and the extra cached reads cost them more than the LDS reads did.
-    constexpr bool q_global = GGML_CUDA_FATTN_TILE_Q_GLOBAL && DKQ <= 256 && ncols >= 64;
+    constexpr bool q_global = GGML_CUDA_FATTN_TILE_Q_GLOBAL && ggml_cuda_fattn_tile_use_q_global(DKQ, ncols);
 #else
     constexpr bool q_global = false;
 #endif // FAST_FP16_AVAILABLE
@@ -1533,7 +1545,7 @@ static __global__ void flash_attn_tile(
 
 #pragma unroll
     for (int jc0 = 0; jc0 < cpw; ++jc0) {
-        KQ_sum[jc0] = warp_reduce_sum<warp_size>(KQ_sum[jc0]);
+        KQ_sum[jc0] = warp_reduce_sum<warp_size, false, false>(KQ_sum[jc0]);
     }
 
     if constexpr (np > 1) {
@@ -1692,7 +1704,11 @@ static __global__ void flash_attn_tile(
               s21,  s22,  s23,
               ne31, ne32, ne33,
               s31,  s32,  s33, bias);
+#if defined(GGML_USE_HIP)
+    __builtin_trap();
+#else
     NO_DEVICE_CODE;
+#endif
 #endif // FLASH_ATTN_AVAILABLE
 }
 #ifdef __clang__
@@ -1793,13 +1809,13 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
         const int nbatch_fa = ggml_cuda_fattn_tile_get_nbatch_fa(type_K, type_V, DKQ, DV, cols_per_block, cc);
         fattn_kernel_t fattn_kernel = flash_attn_tile<DKQ, DV, cols_per_block/ncols2, ncols2, use_logit_softcap, bias_indexed, type_K, type_V, use_kv_rows>;
         // The q_h2 argument must mirror the kernel-side q_global condition
-        // (GGML_CUDA_FATTN_TILE_Q_GLOBAL && DKQ <= 256 && ncols >= 64): the wide RDNA2 kernels
+        // (GGML_CUDA_FATTN_TILE_Q_GLOBAL && ggml_cuda_fattn_tile_use_q_global(DKQ, ncols)): the wide RDNA2 kernels
         // read Q from the Q_h2 global half2 buffer, and omitting the argument here (default
         // false) passed a null pointer to the kernel -> illegal memory access (decode band).
         launch_fattn<DV, cols_per_block/ncols2, ncols2, char, char>
             (ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa,
             need_f16_K, need_f16_V, false, false, kv_native_cap_K, kv_native_cap_V, warp_size, false,
-            /*q_h2*/ GGML_CUDA_CC_IS_RDNA2(cc) && fast_fp16_available(cc) && DKQ <= 256 && cols_per_block >= 64);
+            /*q_h2*/ GGML_CUDA_CC_IS_RDNA2(cc) && fast_fp16_available(cc) && ggml_cuda_fattn_tile_use_q_global(DKQ, cols_per_block));
         return;
     }
 
@@ -1825,7 +1841,7 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
             launch_fattn<DV, cols_per_block/ncols2, ncols2, char, char>
                 (ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa,
                 need_f16_K, need_f16_V, false, false, kv_native_cap_K, kv_native_cap_V, warp_size, false,
-                /*q_h2*/ rdna2 && fast_fp16_available(cc) && DKQ <= 256 && cols_per_block >= 64);
+                /*q_h2*/ rdna2 && fast_fp16_available(cc) && ggml_cuda_fattn_tile_use_q_global(DKQ, cols_per_block));
             return;
         }
     }
@@ -1842,7 +1858,7 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
             launch_fattn<DV, cols_per_block/ncols2, ncols2, char, char>
                 (ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa,
                 need_f16_K, need_f16_V, false, false, kv_native_cap_K, kv_native_cap_V, warp_size, false,
-                /*q_h2*/ rdna2 && fast_fp16_available(cc) && DKQ <= 256 && cols_per_block >= 64);
+                /*q_h2*/ rdna2 && fast_fp16_available(cc) && ggml_cuda_fattn_tile_use_q_global(DKQ, cols_per_block));
             return;
         }
     }
@@ -1856,7 +1872,7 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
             launch_fattn<DV, cols_per_block/ncols2, ncols2, char, char>
                 (ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa,
                 need_f16_K, need_f16_V, false, false, kv_native_cap_K, kv_native_cap_V, warp_size, false,
-                /*q_h2*/ rdna2 && fast_fp16_available(cc) && DKQ <= 256 && cols_per_block >= 64);
+                /*q_h2*/ rdna2 && fast_fp16_available(cc) && ggml_cuda_fattn_tile_use_q_global(DKQ, cols_per_block));
             return;
         }
     }
@@ -1870,7 +1886,7 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
             launch_fattn<DV, cols_per_block/ncols2, ncols2, char, char>
                 (ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa,
                 need_f16_K, need_f16_V, false, false, kv_native_cap_K, kv_native_cap_V, warp_size, false,
-                /*q_h2*/ rdna2 && fast_fp16_available(cc) && DKQ <= 256 && cols_per_block >= 64);
+                /*q_h2*/ rdna2 && fast_fp16_available(cc) && ggml_cuda_fattn_tile_use_q_global(DKQ, cols_per_block));
             return;
         }
     }
@@ -1884,7 +1900,7 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
             launch_fattn<DV, cols_per_block/ncols2, ncols2, char, char>
                 (ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa,
                 need_f16_K, need_f16_V, false, false, kv_native_cap_K, kv_native_cap_V, warp_size, false,
-                /*q_h2*/ rdna2 && fast_fp16_available(cc) && DKQ <= 256 && cols_per_block >= 64);
+                /*q_h2*/ rdna2 && fast_fp16_available(cc) && ggml_cuda_fattn_tile_use_q_global(DKQ, cols_per_block));
             return;
         }
     }
@@ -1897,7 +1913,7 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
         launch_fattn<DV, cols_per_block/ncols2, ncols2, char, char>
             (ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa,
                 need_f16_K, need_f16_V, false, false, kv_native_cap_K, kv_native_cap_V, warp_size, false,
-                /*q_h2*/ rdna2 && fast_fp16_available(cc) && DKQ <= 256 && cols_per_block >= 64);
+                /*q_h2*/ rdna2 && fast_fp16_available(cc) && ggml_cuda_fattn_tile_use_q_global(DKQ, cols_per_block));
         return;
     }
 

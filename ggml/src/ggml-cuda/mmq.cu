@@ -2,6 +2,7 @@
 #include "common-context.cuh"
 #include "common-rdna-host.cuh"
 #include "mmq.cuh"
+#include "hyperconn.cuh"
 #include "mmq-config.cuh"
 #include "mmq-moe-kq-f16.cuh"
 #include "mmq-few.cuh"
@@ -13,6 +14,8 @@
 
 #include <climits>
 #include <cstdint>
+#include <mutex>
+#include <unordered_map>
 
 static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream, const ggml_prec prec_src1) {
     switch (args.type_x) {
@@ -179,6 +182,9 @@ static void ggml_cuda_mul_mat_q_switch_type_gate(ggml_backend_cuda_context & ctx
         case GGML_TYPE_Q6_K:
             mul_mat_q_case<GGML_TYPE_Q6_K, GGML_PREC_Q8, false, true>(ctx, args, stream);
             break;
+        case GGML_TYPE_IQ4_XS:
+            mul_mat_q_case<GGML_TYPE_IQ4_XS, GGML_PREC_Q8, false, true>(ctx, args, stream);
+            break;
         default:
             fprintf(stderr, "gate type = %d\n", (int) args.type_x);
             GGML_ABORT("fatal error: fused gate MMQ not implemented for this type");
@@ -220,12 +226,52 @@ static void ggml_cuda_mmq_select_J(const ggml_type type, const bool fallback, co
     nthreads_best = 0;
     int ntiles_J_best = INT_MAX;
 
-    // RDNA3.5 and RDNA4 (as in r49's mul_mat_q_switch_J: mmq_routed_compact_arch_ok); RDNA4 gets the IQ-type bands
-    if (!has_gate && has_ids && mmq_rdna3_5_id_n_experts_ok(nchannels_y) && mmq_routed_compact_arch_ok(cc) && !fallback) {
-        // RDNA3.5 mul_mat_id: pick the J width from the rows-per-expert range instead of the generic
-        // tile-count loop (which sizes J to the flattened row count and leaves every per-expert tile
-        // mostly empty). Mirrors halo-box/strix-llama.cpp mmq_rdna3_5_id_get_J (gfx1151-measured).
-        if ((type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ3_XXS) &&
+    static const bool routed_gate_on = [] {
+        const char * e = getenv("GGML_CUDA_MMQ_ROUTED_GATE");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    const int J_max_gate = has_gate
+        ? (GGML_CUDA_CC_IS_RDNA2(cc)
+            ? 32
+            : (GGML_CUDA_CC_IS_RDNA4(cc) || GGML_CUDA_CC_IS_RDNA3_5(cc) || GGML_CUDA_CC_IS_RDNA3_0(cc))
+            ? (type == GGML_TYPE_Q6_K ? 64 :
+               type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K ? 96 :
+               type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q3_K || type == GGML_TYPE_IQ4_XS ? 64 : 128)
+            : 128)
+        : 128;
+
+    // RDNA2, RDNA3.5, and RDNA4 routed-compact J selection
+    if ((!has_gate || routed_gate_on) && has_ids && mmq_rdna3_5_id_n_experts_ok(nchannels_y) && mmq_routed_compact_arch_ok(cc) && !fallback) {
+        if (GGML_CUDA_CC_IS_RDNA2(cc)) {
+            const int64_t rows_per_expert = (ncols_dst + nchannels_y - 1) / nchannels_y;
+            static const int rdna2_j_override = [] {
+                const char * e = getenv("GGML_RDNA2_ID_J");
+                return e != nullptr ? atoi(e) : 0;
+            }();
+            // Size J slightly above the mean rows_per_expert to absorb Poisson routing tail variance
+            // and avoid splitting hot experts into 2 weight-reading tiles (measured +14.5% Q4_K / +3.8% IQ4_XS at rpe=16).
+            const int J_default =
+                (type == GGML_TYPE_Q8_0 || type == GGML_TYPE_IQ4_XS || type == GGML_TYPE_IQ4_NL ||
+                 type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K   || type == GGML_TYPE_Q6_K)
+                ? (rows_per_expert <=  6 ?  8 :
+                   rows_per_expert <= 12 ? 16 :
+                   rows_per_expert <= 20 ? 24 :
+                   rows_per_expert <= 28 ? 32 :
+                   rows_per_expert <= 44 ? 48 : 64)
+                : 0;
+            int J_rdna2 = rdna2_j_override > 0 ? rdna2_j_override : J_default;
+            if (has_gate && J_rdna2 > J_max_gate) {
+                J_rdna2 = J_max_gate;
+            }
+            if (J_rdna2 != 0) {
+                const ggml_cuda_mmq_config config = ggml_cuda_mmq_get_config(type, J_rdna2, fallback, cc, prec_src1);
+                if (config.type != GGML_TYPE_COUNT && mmq_get_nbytes_shared(config, cc) <= smpbo) {
+                    J_best = J_rdna2;
+                    nthreads_best = config.nthreads;
+                    ntiles_J_best = 1;
+                }
+            }
+        } else if ((type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ3_XXS) &&
                 (ncols_dst + nchannels_y - 1) / nchannels_y == 48) {
             constexpr int J_rdna3_5 = 48;
             const ggml_cuda_mmq_config config = ggml_cuda_mmq_get_config(type, J_rdna3_5, fallback, cc, prec_src1);
@@ -245,6 +291,9 @@ static void ggml_cuda_mmq_select_J(const ggml_type type, const bool fallback, co
             }();
             if (type == GGML_TYPE_Q6_K && q6_compact_j >= 0) {
                 J_rdna3_5 = q6_compact_j;
+            }
+            if (has_gate && J_rdna3_5 > J_max_gate) {
+                J_rdna3_5 = (type == GGML_TYPE_IQ4_XS || type == GGML_TYPE_Q8_0) ? 48 : J_max_gate;
             }
             if (J_rdna3_5 != 0) {
                 const ggml_cuda_mmq_config config = ggml_cuda_mmq_get_config(type, J_rdna3_5, fallback, cc, prec_src1);
@@ -270,11 +319,6 @@ static void ggml_cuda_mmq_select_J(const ggml_type type, const bool fallback, co
     if (has_gate) {
         // The fused gate+up kernel keeps two accumulators live; J_max_gate is per-type, measured
         // on RDNA4 (gfx1151/gfx1100 validation 2026-09-05).
-        const int J_max_gate = (GGML_CUDA_CC_IS_RDNA4(cc) || GGML_CUDA_CC_IS_RDNA3_5(cc) || GGML_CUDA_CC_IS_RDNA3_0(cc))
-            ? (type == GGML_TYPE_Q6_K ? 64 :
-               type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K ? 96 :
-               type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q3_K ? 64 : 128)
-            : 128;
         J_cap = std::min(J_cap, J_max_gate);
     }
 
@@ -313,6 +357,224 @@ static moe_cache_l1_src mmq_resolve_prefill_l1(const ggml_tensor * weight, int d
         moe_cache_materialize_prefill_l1(weight->data, device, stream);
     }
     return l1;
+}
+
+// Per-graph dense MMQ block_q8_1_mmq activation cache (one slot per ds_layout: D4, DS4, D2S6).
+// Eliminates redundant quantize_mmq_q8_1_cuda passes across shared-input dense GEMMs (e.g. qkv/z/beta_alpha,
+// Q/K/V, unfused gate/up, router+shared-expert) and lets hc_combine_norm_multi_f32 emit D4 Q8_1 inline.
+// GGML_CUDA_MMQ_Q8_1_CACHE=0 disables it (bit-identical output).
+static bool ggml_cuda_mmq_q8_1_cache_on() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_CUDA_MMQ_Q8_1_CACHE");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    return on;
+}
+
+namespace {
+struct mmq_q8_1_slot {
+    const ggml_tensor * src1 = nullptr;
+    const void * data = nullptr;
+    int stream_no = 0;
+    int64_t ne10 = 0;
+    int64_t ne10_padded = 0;
+    int64_t ne11 = 0;
+    int64_t ne12 = 0;
+    int64_t ne13 = 0;
+    int64_t s11 = 0;
+    int64_t s12 = 0;
+    int64_t s13 = 0;
+    size_t cap = 0;
+    std::unique_ptr<ggml_cuda_pool_alloc<char>> buf;
+};
+struct mmq_q8_1_ctx_cache {
+    mmq_q8_1_slot slots[3];
+};
+std::mutex g_mmq_q8_1_cache_mtx;
+std::unordered_map<const ggml_backend_cuda_context *, mmq_q8_1_ctx_cache> g_mmq_q8_1_caches;
+
+void mmq_q8_1_buf_del(void * p) {
+    delete (ggml_cuda_pool_alloc<char> *) p;
+}
+
+constexpr size_t mmq_q8_1_max_pad() {
+    // Covers any J_best <= 128 and nthreads <= 256 (chunk = 1024 B).
+    constexpr size_t chunk = 256 * sizeof(int);
+    return ((128 * sizeof(block_q8_1_mmq) + chunk - 1) / chunk) * chunk;
+}
+} // namespace
+
+void ggml_cuda_mmq_q8_1_cache_clear(ggml_backend_cuda_context & ctx) {
+    std::lock_guard<std::mutex> lock(g_mmq_q8_1_cache_mtx);
+    auto it = g_mmq_q8_1_caches.find(&ctx);
+    if (it == g_mmq_q8_1_caches.end()) {
+        return;
+    }
+    for (auto & s : it->second.slots) {
+        ctx.pool_stack_kill(s.buf.release());
+        s.src1 = nullptr;
+        s.data = nullptr;
+        s.cap  = 0;
+    }
+    g_mmq_q8_1_caches.erase(it);
+}
+
+void * ggml_cuda_mmq_q8_1_cache_get(
+        ggml_backend_cuda_context & ctx, const ggml_tensor * root, int ds_layout,
+        int64_t ne10, int64_t ne10_padded, int64_t ne11, int64_t ne12, int64_t ne13,
+        int64_t s11, int64_t s12, int64_t s13, size_t nbytes_data, size_t nbytes_needed, bool & found) {
+    found = false;
+    if (!ggml_cuda_mmq_q8_1_cache_on() || ds_layout < 0 || ds_layout >= 3) {
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> lock(g_mmq_q8_1_cache_mtx);
+    mmq_q8_1_slot & s = g_mmq_q8_1_caches[&ctx].slots[ds_layout];
+    if (s.buf != nullptr && s.src1 == root && s.data == root->data && s.stream_no == ctx.curr_stream_no &&
+            s.ne10 == ne10 && s.ne10_padded == ne10_padded &&
+            s.ne11 == ne11 && s.ne12 == ne12 && s.ne13 == ne13 &&
+            s.s11 == s11 && (ne12 <= 1 || s.s12 == s12) && (ne13 <= 1 || s.s13 == s13) &&
+            s.cap >= nbytes_needed) {
+        found = true;
+        return s.buf->get();
+    }
+    const size_t alloc_bytes = std::max(nbytes_needed, nbytes_data + mmq_q8_1_max_pad());
+    if (s.buf == nullptr || s.stream_no != ctx.curr_stream_no || s.cap < alloc_bytes) {
+        ctx.pool_stack_kill(s.buf.release());
+        auto * buf = new ggml_cuda_pool_alloc<char>(ctx.pool(), alloc_bytes);
+        ctx.pool_stack_push(buf, (void *) buf->get(), mmq_q8_1_buf_del, alloc_bytes, ggml_backend_cuda_context::POOL_STACK_BF16);
+        s.buf       = std::unique_ptr<ggml_cuda_pool_alloc<char>>(buf);
+        s.stream_no = ctx.curr_stream_no;
+        s.cap       = alloc_bytes;
+    }
+    s.src1        = root;
+    s.data        = root->data;
+    s.ne10        = ne10;
+    s.ne10_padded = ne10_padded;
+    s.ne11        = ne11;
+    s.ne12        = ne12;
+    s.ne13        = ne13;
+    s.s11         = s11;
+    s.s12         = s12;
+    s.s13         = s13;
+    return s.buf->get();
+}
+
+void * ggml_cuda_mmq_q8_1_cache_put_d4(
+        ggml_backend_cuda_context & ctx, const ggml_tensor * root,
+        int64_t ne10, int64_t ne11, int64_t ne12, int64_t ne13) {
+    if (!ggml_cuda_mmq_q8_1_cache_on() || root == nullptr || root->data == nullptr) {
+        return nullptr;
+    }
+    const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
+    const size_t  nbytes_data = (size_t) ne13 * ne12 * ne11 * ne10_padded * sizeof(block_q8_1_mmq) / QK8_1_MMQ;
+    const size_t  alloc_bytes = nbytes_data + mmq_q8_1_max_pad();
+    std::lock_guard<std::mutex> lock(g_mmq_q8_1_cache_mtx);
+    mmq_q8_1_slot & s = g_mmq_q8_1_caches[&ctx].slots[MMQ_Q8_1_DS_LAYOUT_D4];
+    if (s.buf == nullptr || s.stream_no != ctx.curr_stream_no || s.cap < alloc_bytes) {
+        ctx.pool_stack_kill(s.buf.release());
+        auto * buf = new ggml_cuda_pool_alloc<char>(ctx.pool(), alloc_bytes);
+        ctx.pool_stack_push(buf, (void *) buf->get(), mmq_q8_1_buf_del, alloc_bytes, ggml_backend_cuda_context::POOL_STACK_BF16);
+        s.buf       = std::unique_ptr<ggml_cuda_pool_alloc<char>>(buf);
+        s.stream_no = ctx.curr_stream_no;
+        s.cap       = alloc_bytes;
+    }
+    s.src1        = root;
+    s.data        = root->data;
+    s.ne10        = ne10;
+    s.ne10_padded = ne10_padded;
+    s.ne11        = ne11;
+    s.ne12        = ne12;
+    s.ne13        = ne13;
+    s.s11         = ne10;
+    s.s12         = ne10 * ne11;
+    s.s13         = ne10 * ne11 * ne12;
+    return s.buf->get();
+}
+
+// On RDNA4 (multiProcessorCount reports WGPs = CU/2, so ncu = 2 * nsm), small-M dense GEMMs
+// (e.g. 260-row fallback hc_down_inject, 256-row router, 64/48-row beta_alpha, 512-row K/V/shared-expert)
+// get too few tiles at J=128 and leave most CUs idle. Shrink J downward until at least 2 tiles/CU.
+static void ggml_cuda_mmq_rdna4_shrink_small_m(
+        const ggml_type type, const bool fallback, const int cc, const int nsm, const size_t smpbo,
+        const ggml_prec prec_src1, const int64_t ne01, const int64_t ncols_opt,
+        const int64_t ne12, const int64_t ne13, const bool has_gate,
+        int & J_best, int & nthreads_best) {
+    if (!GGML_CUDA_CC_IS_RDNA4(cc) || has_gate || J_best <= 16 || ncols_opt < 32) {
+        return;
+    }
+    static const bool shrink_on = [] {
+        const char * e = getenv("GGML_CUDA_RDNA4_SMALL_M_J");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    if (!shrink_on) {
+        return;
+    }
+    const int64_t target_tiles = (int64_t) 4 * nsm; // 2 blocks per CU (nsm is WGPs on RDNA4)
+    auto tiles_for = [&](const int J, const int I) -> int64_t {
+        return ((ncols_opt + J - 1) / J) * ((ne01 + I - 1) / I) * ne12 * ne13;
+    };
+    const ggml_cuda_mmq_config cfg_cur = ggml_cuda_mmq_get_config(type, J_best, fallback, cc, prec_src1);
+    if (cfg_cur.type == GGML_TYPE_COUNT || tiles_for(J_best, cfg_cur.I) >= target_tiles) {
+        return;
+    }
+    static constexpr int cand_J[] = { 64, 32, 16 };
+    for (int J : cand_J) {
+        if (J >= J_best) {
+            continue;
+        }
+        const ggml_cuda_mmq_config cfg = ggml_cuda_mmq_get_config(type, J, fallback, cc, prec_src1);
+        if (cfg.type == GGML_TYPE_COUNT || mmq_get_nbytes_shared(cfg, cc) > smpbo) {
+            continue;
+        }
+        J_best        = J;
+        nthreads_best = cfg.nthreads;
+        if (tiles_for(J, cfg.I) >= target_tiles) {
+            break;
+        }
+    }
+}
+
+// On RDNA2 (multiProcessorCount reports WGPs = CU/2, so ncu = 2 * nsm), small-M dense GEMMs
+// (e.g. 48-row ssm_alpha/beta, 260-row hc_*_down_inject, 512-row shared-expert gate/up) get
+// too few tiles at J=128/64 and leave most CUs idle. Shrink J downward until at least 2 tiles/CU.
+static void ggml_cuda_mmq_rdna2_shrink_small_m(
+        const ggml_type type, const bool fallback, const int cc, const int nsm, const size_t smpbo,
+        const ggml_prec prec_src1, const int64_t ne01, const int64_t ncols_opt,
+        const int64_t ne12, const int64_t ne13, const bool has_gate,
+        int & J_best, int & nthreads_best) {
+    if (!GGML_CUDA_CC_IS_RDNA2(cc) || has_gate || J_best <= 8 || ncols_opt < 32) {
+        return;
+    }
+    static const bool shrink_on = [] {
+        const char * e = getenv("GGML_CUDA_RDNA2_SMALL_M_J");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    if (!shrink_on) {
+        return;
+    }
+    const int64_t target_tiles = (int64_t) 4 * nsm; // 2 blocks per CU (nsm is WGPs on RDNA2)
+    auto tiles_for = [&](const int J, const int I) -> int64_t {
+        return ((ncols_opt + J - 1) / J) * ((ne01 + I - 1) / I) * ne12 * ne13;
+    };
+    const ggml_cuda_mmq_config cfg_cur = ggml_cuda_mmq_get_config(type, J_best, fallback, cc, prec_src1);
+    if (cfg_cur.type == GGML_TYPE_COUNT || tiles_for(J_best, cfg_cur.I) >= target_tiles) {
+        return;
+    }
+    static constexpr int cand_J[] = { 64, 32, 16, 8 };
+    for (int J : cand_J) {
+        if (J >= J_best) {
+            continue;
+        }
+        const ggml_cuda_mmq_config cfg = ggml_cuda_mmq_get_config(type, J, fallback, cc, prec_src1);
+        if (cfg.type == GGML_TYPE_COUNT || mmq_get_nbytes_shared(cfg, cc) > smpbo) {
+            continue;
+        }
+        J_best        = J;
+        nthreads_best = cfg.nthreads;
+        if (tiles_for(J, cfg.I) >= target_tiles) {
+            break;
+        }
+    }
 }
 
 static bool ggml_cuda_mul_mat_q_pair_impl(ggml_backend_cuda_context & ctx, ggml_tensor * dst0, ggml_tensor * dst1,
@@ -384,19 +646,40 @@ static bool ggml_cuda_mul_mat_q_pair_impl(ggml_backend_cuda_context & ctx, ggml_
                     }
                 }
             }
+            ggml_cuda_mmq_rdna4_shrink_small_m(src0_i->type, fallback, cc, ggml_cuda_info().devices[id].nsm, smpbo,
+                GGML_PREC_Q8, src0_i->ne[1], ne11, ne12, ne13, /*has_gate=*/false, J_best_i[i], nthreads_best_i[i]);
+            ggml_cuda_mmq_rdna2_shrink_small_m(src0_i->type, fallback, cc, ggml_cuda_info().devices[id].nsm, smpbo,
+                GGML_PREC_Q8, src0_i->ne[1], ne11, ne12, ne13, /*has_gate=*/false, J_best_i[i], nthreads_best_i[i]);
             GGML_ASSERT(J_best_i[i] > 0);
             const size_t chunk = (size_t) nthreads_best_i[i] * sizeof(int);
             const size_t pad   = ((size_t) J_best_i[i]*sizeof(block_q8_1_mmq) + chunk - 1)/chunk*chunk;
             nbytes_src1_q8_1 = std::max(nbytes_src1_q8_1,
                 ne13*ne12*ne11*ne10_padded * sizeof(block_q8_1_mmq) / QK8_1_MMQ + pad);
         }
-        ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool(), nbytes_src1_q8_1);
         const int64_t s11 = src1->nb[1] / ts_src1;
         const int64_t s12 = src1->nb[2] / ts_src1;
         const int64_t s13 = src1->nb[3] / ts_src1;
-        quantize_mmq_q8_1_cuda(src1->data, src1->type, nullptr, src1_q8_1.get(), src0->type, ne10, s11, s12, s13,
-                               ne10_padded, ne11, ne12, ne13, q8_1_chunks, stream);
-        CUDA_CHECK(cudaGetLastError());
+        const ggml_tensor * src1_root = src1;
+        while (src1_root->view_src != nullptr) {
+            src1_root = src1_root->view_src;
+        }
+        const size_t nbytes_data = (size_t) ne13*ne12*ne11*ne10_padded * sizeof(block_q8_1_mmq) / QK8_1_MMQ;
+        const bool can_cache = src1->type == GGML_TYPE_F32 && src1->data == src1_root->data && ctx.q8_1_src_range_ok(src1, src1->data);
+        bool cached = false;
+        void * q8_ptr = can_cache
+            ? ggml_cuda_mmq_q8_1_cache_get(ctx, src1_root, (int) mmq_get_q8_1_ds_layout(src0->type, cc),
+                ne10, ne10_padded, ne11, ne12, ne13, s11, s12, s13, nbytes_data, nbytes_src1_q8_1, cached)
+            : nullptr;
+        ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool());
+        if (q8_ptr == nullptr) {
+            src1_q8_1.alloc(nbytes_src1_q8_1);
+            q8_ptr = src1_q8_1.get();
+        }
+        if (!cached) {
+            quantize_mmq_q8_1_cuda(src1->data, src1->type, nullptr, q8_ptr, src0->type, ne10, s11, s12, s13,
+                                   ne10_padded, ne11, ne12, ne13, q8_1_chunks, stream);
+            CUDA_CHECK(cudaGetLastError());
+        }
         const int64_t s12_q = ne11 * ne10_padded * sizeof(block_q8_1) / (QK8_1 * sizeof(int));
         const int64_t s13_q = ne12 * s12_q;
         for (int i = 0; i < 2; ++i) {
@@ -414,7 +697,7 @@ static bool ggml_cuda_mul_mat_q_pair_impl(ggml_backend_cuda_context & ctx, ggml_
             // grid's x); it used to be `ncols_max`, a column COUNT the launcher divided by J itself.
             const int64_t ntj_i = (ne11 + J_best_i[i] - 1) / J_best_i[i];
             const mmq_args args = {
-                (const char *) src0_i->data, src0_i->type, (const int *) src1_q8_1.get(), nullptr, nullptr, (void *) dst_i->data,
+                (const char *) src0_i->data, src0_i->type, (const int *) q8_ptr, nullptr, nullptr, (void *) dst_i->data,
                 nullptr, nullptr, dst_i->type,
                 src0_i->ne[0], src0_i->ne[1], dst_i->ne[1], s01, ne11, s1,
                 src0_i->ne[2], ne12, s02, s12_q, s2,
@@ -456,7 +739,7 @@ static bool ggml_cuda_mul_mat_q_pair_impl(ggml_backend_cuda_context & ctx, ggml_
         const ggml_tensor * src0_i = src0s[i];
         const bool fallback = src0_i->ne[1] % 128 != 0;
         int64_t ncols_opt = ne12;
-        if (GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc)) {
+        if (GGML_CUDA_CC_IS_RDNA2(cc) || GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc)) {
             // each expert only sees ne12*n_expert_used/ne02 tokens on average
             ncols_opt = (ne12*n_expert_used + src0_i->ne[2] - 1) / src0_i->ne[2];
         }
@@ -561,7 +844,7 @@ static bool ggml_cuda_mul_mat_q_pair_impl(ggml_backend_cuda_context & ctx, ggml_
         // the first J that covers the row).  It must be set like ggml_cuda_mul_mat_q does; leaving
         // it 0 made every J give ntiles_x == 0, so the loop picked J=8 (the slowest tile).
         int64_t ncols_opt = ne12;
-        if (GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc)) {
+        if (GGML_CUDA_CC_IS_RDNA2(cc) || GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc)) {
             // each expert only sees ne12*n_expert_used/ne02 tokens on average
             ncols_opt = (ne12*dst_i->ne[1] + src0_i->ne[2] - 1) / src0_i->ne[2];
         }
@@ -636,6 +919,7 @@ void ggml_cuda_mul_mat_q(
 
     const int    id    = ggml_cuda_get_device();
     const int    cc    = ggml_cuda_info().devices[id].cc;
+    const int    nsm   = ggml_cuda_info().devices[id].nsm;
     const size_t smpbo = ggml_cuda_info().devices[id].smpbo;
     // halo-box merge (gated): chunk the q8_1 mmq-feed quantize on gfx1151 (see quantize.cuh)
     const int q8_1_chunks = ggml_cuda_quantize_mmq_q8_1_n_chunks(cc);
@@ -713,9 +997,10 @@ void ggml_cuda_mul_mat_q(
                 ncols_opt = ncols_opt <= 8 ? 16 : 32;
             }
         }
+        const bool has_gate = (fusion != nullptr && fusion->gate != nullptr);
         ggml_cuda_mmq_select_J(src0->type, fallback, cc, smpbo, prec_src1, ncols_opt,
             /*has_ids=*/ids != nullptr, /*nchannels_y=*/ids != nullptr ? ne02 : 1, ncols_dst,
-            /*has_gate=*/(fusion != nullptr && fusion->gate != nullptr), J_best, nthreads_best);
+            has_gate, J_best, nthreads_best);
         if (!ids && !fallback && GGML_CUDA_CC_IS_RDNA4(cc) && src0->type == GGML_TYPE_Q8_0 && prec_src1 == GGML_PREC_Q8 && J_best == 128) {
             const int ncu = ggml_cuda_info().devices[id].nsm * 2;
             if (((ne01 + 127) / 128) * ((ne11 + 127) / 128) < ncu) {
@@ -725,6 +1010,12 @@ void ggml_cuda_mul_mat_q(
                     nthreads_best = c64.nthreads;
                 }
             }
+        }
+        if (!ids) {
+            ggml_cuda_mmq_rdna4_shrink_small_m(src0->type, fallback, cc, nsm, smpbo, prec_src1,
+                ne01, ncols_opt, ne12, ne13, has_gate, J_best, nthreads_best);
+            ggml_cuda_mmq_rdna2_shrink_small_m(src0->type, fallback, cc, nsm, smpbo, prec_src1,
+                ne01, ncols_opt, ne12, ne13, has_gate, J_best, nthreads_best);
         }
     }
     GGML_ASSERT(J_best > 0);
@@ -757,22 +1048,44 @@ void ggml_cuda_mul_mat_q(
     if (!ids) {
         const int ntj = (ne1 + J_best - 1) / J_best;
 
-        const size_t nbytes_src1_q8_1 = ne13*ne12 * ne11*ne10_padded * y_block_size/y_values_per_block + src1_q8_1_padding;
-        ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool(), nbytes_src1_q8_1);
+        const size_t nbytes_data      = (size_t) ne13*ne12 * ne11*ne10_padded * y_block_size/y_values_per_block;
+        const size_t nbytes_src1_q8_1 = nbytes_data + src1_q8_1_padding;
+
+        const int64_t s11 = src1->nb[1] / ts_src1;
+        const int64_t s12 = src1->nb[2] / ts_src1;
+        const int64_t s13 = src1->nb[3] / ts_src1;
+
+        void * q8_cached_ptr = nullptr;
+        bool   q8_cached_hit = false;
+        if (!use_native_fp4 && !swiglu && src1->type == GGML_TYPE_F32) {
+            const ggml_tensor * src1_root = src1;
+            while (src1_root->view_src != nullptr) {
+                src1_root = src1_root->view_src;
+            }
+            if (src1->data == src1_root->data && ctx.q8_1_src_range_ok(src1, src1->data)) {
+                q8_cached_ptr = ggml_cuda_mmq_q8_1_cache_get(
+                    ctx, src1_root, (int) mmq_get_q8_1_ds_layout(src0->type, cc),
+                    ne10, ne10_padded, ne11, ne12, ne13, s11, s12, s13,
+                    nbytes_data, nbytes_src1_q8_1, q8_cached_hit);
+            }
+        }
+
+        ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool());
+        if (q8_cached_ptr == nullptr) {
+            src1_q8_1.alloc(nbytes_src1_q8_1);
+        }
+        void * src1_q8_1_ptr = q8_cached_ptr != nullptr ? q8_cached_ptr : (void *) src1_q8_1.get();
         ggml_cuda_pool_alloc<float> src1_scale(ctx.pool());
         if (src0->type == GGML_TYPE_NVFP4 && use_native_fp4) {
             src1_scale.alloc(ne13*ne12*ne11 + J_best-1); // Needs to be padded for unconditional memory access.
         }
 
-        {
-            const int64_t s11 = src1->nb[1] / ts_src1;
-            const int64_t s12 = src1->nb[2] / ts_src1;
-            const int64_t s13 = src1->nb[3] / ts_src1;
+        if (!q8_cached_hit) {
             if (use_native_fp4) {
                 static constexpr size_t align_float8 = 32;
                 const bool use_aligned_float8 = ggml_cuda_is_aligned(src1, align_float8);
                 static_assert(sizeof(block_fp4_mmq) == 4 * sizeof(block_q8_1));
-                quantize_mmq_fp4_cuda(src1->data, src1->type, nullptr, src1_q8_1.get(), src1_scale.ptr, src0->type, use_aligned_float8, ne10, s11, s12, s13, ne10_padded,
+                quantize_mmq_fp4_cuda(src1->data, src1->type, nullptr, src1_q8_1_ptr, src1_scale.ptr, src0->type, use_aligned_float8, ne10, s11, s12, s13, ne10_padded,
                                         ne11, ne12, ne13, stream);
 
             } else if (swiglu && swiglu_dense) {
@@ -781,34 +1094,34 @@ void ggml_cuda_mul_mat_q(
                 const int32_t swapped = ggml_get_op_params_i32(swiglu, 1);
                 const float * gate_d = (const float *) swiglu_gate->data + (split ? 0 : (swapped ? ne10 : 0));
                 const float * up_d   = split ? (const float *) swiglu_up->data : (const float *) swiglu_gate->data + (swapped ? 0 : ne10);
-                quantize_mmq_q8_1_glu_cuda(gate_d, up_d, src1_q8_1.get(), src0->type, ne10,
+                quantize_mmq_q8_1_glu_cuda(gate_d, up_d, src1_q8_1_ptr, src0->type, ne10,
                     swiglu_gate->nb[1] / sizeof(float), (split ? swiglu_up->nb[1] : swiglu_gate->nb[1]) / sizeof(float),
                     ne10_padded, ne11, q8_1_chunks, stream);
             } else if (swiglu) {
                 quantize_mmq_q8_1_swiglu_cuda(
-                    (const float *) swiglu_gate->data, (const float *) swiglu_up->data, nullptr, src1_q8_1.get(), src0->type,
+                    (const float *) swiglu_gate->data, (const float *) swiglu_up->data, nullptr, src1_q8_1_ptr, src0->type,
                     ne10, ne10_padded, ne11 * ne12 * ne13, /*logical_n1=*/1,
                     swiglu_gate->nb[1] / sizeof(float), swiglu_gate->nb[1] / sizeof(float),
                     swiglu_up->nb[1] / sizeof(float), swiglu_up->nb[1] / sizeof(float), stream);
             } else {
-                quantize_mmq_q8_1_cuda(src1->data, src1->type, nullptr, src1_q8_1.get(), src0->type, ne10, s11, s12, s13, ne10_padded,
+                quantize_mmq_q8_1_cuda(src1->data, src1->type, nullptr, src1_q8_1_ptr, src0->type, ne10, s11, s12, s13, ne10_padded,
                                        ne11, ne12, ne13, q8_1_chunks, stream);
             }
             CUDA_CHECK(cudaGetLastError());
         }
 
         // Stride depends on quantization format
-        const int64_t s12 = use_native_fp4 ?
+        const int64_t s12_q = use_native_fp4 ?
                                 ne11 * ne10_padded * sizeof(block_fp4_mmq) / (QK_FP4_MMQ * sizeof(int)) :
                                 ne11 * ne10_padded * sizeof(block_q8_1) / (QK8_1 * sizeof(int));
-        const int64_t s13 = ne12*s12;
+        const int64_t s13_q = ne12*s12_q;
 
         const mmq_args args = {
-            src0_d, src0->type, (const int *) src1_q8_1.ptr, nullptr, nullptr, dst_d,
+            src0_d, src0->type, (const int *) src1_q8_1_ptr, nullptr, nullptr, dst_d,
             src0->type == GGML_TYPE_NVFP4 && use_native_fp4 ? src1_scale.ptr : nullptr, nullptr, dst->type,
             ne00, ne01, ne1, s01, ne11, s1,
-            ne02, ne12, s02, s12, s2,
-            ne03, ne13, s03, s13, s3,
+            ne02, ne12, s02, s12_q, s2,
+            ne03, ne13, s03, s13_q, s3,
             ntj, J_best, fusion_device};
         ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
         return;

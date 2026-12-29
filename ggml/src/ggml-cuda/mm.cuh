@@ -33,6 +33,7 @@ struct ggml_cuda_mm_fusion_args_host {
     const ggml_tensor * shared_up = nullptr;
     const ggml_tensor * shared_gate = nullptr;
     ggml_tensor * shared_dst = nullptr;
+    const ggml_tensor * shared_src1 = nullptr;
     // dense row concat (ggml_cuda_mul_mat_row_concat_try_fuse): up to two more weights over the same src1, their rows
     // appended after the rows of src0 in the same launch, each written to its own destination
     const ggml_tensor * cat_x[2] = { nullptr, nullptr };
@@ -66,6 +67,11 @@ struct ggml_cuda_mm_fusion_args_device {
     void * shared_dst = nullptr;
     ggml_type shared_dst_type = GGML_TYPE_F32;
     uint32_t shared_stride_col_dst = 0;
+    // Mixed-type Q8_0 shared-expert lane (gate/up or down) folded into mul_mat_vec_q_moe:
+    bool shared_q8_0 = false;
+    uint32_t shared_stride_row_x = 0;
+    const void * shared_y = nullptr;
+    uint32_t shared_stride_col_y = 0;
     // fused MoE gate/up + GLU (mul_mat_vec_q_moe, 1 token): the GLU output's Q8_1 for the down projection (nullptr = off),
     // its counters and the Q8_1 blocks per expert slot (padded row / QK8_1)
     block_q8_1 * glu_q8 = nullptr;

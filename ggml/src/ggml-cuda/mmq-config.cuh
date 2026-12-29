@@ -99,6 +99,12 @@ struct ggml_cuda_mmq_config {
 
     constexpr __device__ int rows_per_warp() const {
 #if defined(AMD_MFMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+#if defined(RDNA4)
+        if (J >= 64 && J % 32 == 0 && I >= 32 && ((nthreads / 32) % 2 == 0) && I == (nthreads / 32) * 16 &&
+            type == GGML_TYPE_Q4_K) {
+            return 32;
+        }
+#endif // defined(RDNA4)
         return 16;
 #else
         return J >= 48 && J % 16 == 0 ? 32 : 16;
@@ -315,6 +321,19 @@ static constexpr __device__ int ggml_cuda_mmq_get_rows_per_warp(ggml_type type, 
     return ggml_cuda_mmq_get_config(type, J, fallback, prec_src1).rows_per_warp();
 }
 
+static constexpr __host__ __device__ bool ggml_cuda_mmq_rdna2_direct_y(ggml_type type) {
+    GGML_UNUSED(type);
+    return false; // disabled temporarily until sram_stride direct-Y fast path is ported onto r685 unified mmq-vec-dot.cuh
+}
+
+static __device__ __forceinline__ void ggml_cuda_mmq_lds_barrier() {
+#if defined(GGML_USE_HIP) && defined(RDNA2)
+    asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+#else
+    __syncthreads();
+#endif
+}
+
 static __host__ int ggml_cuda_mmq_get_nbytes_shared_x(const ggml_cuda_mmq_config & config, const int cc) {
     return config.I * ggml_cuda_mmq_calc_sram_stride(config.sram_layout, ggml_cuda_mmq_get_sram_padding(config.sram_layout, cc)) * 4;
 }
@@ -348,6 +367,9 @@ struct mmq_args {
 static size_t mmq_get_nbytes_shared(const ggml_cuda_mmq_config & config, const int cc) {
     const size_t nbs_ids = config.J*sizeof(int);
     const size_t nbs_x = ggml_cuda_mmq_get_nbytes_shared_x(config, cc);
+    if (GGML_CUDA_CC_IS_RDNA2(cc) && !config.use_mma_data_layout(cc) && ggml_cuda_mmq_rdna2_direct_y(config.type)) {
+        return nbs_ids + nbs_x;
+    }
     const size_t nbs_y = config.J * (sizeof(block_q8_1_mmq));
     return nbs_ids + nbs_x + GGML_PAD(nbs_y, config.nthreads*sizeof(int));
 }
@@ -390,6 +412,7 @@ extern DECL_MMQ_CASE_GATE(GGML_TYPE_Q4_K);
 extern DECL_MMQ_CASE_GATE(GGML_TYPE_Q5_K);
 extern DECL_MMQ_CASE_GATE(GGML_TYPE_Q6_K);
 extern DECL_MMQ_CASE_GATE(GGML_TYPE_Q8_0);
+extern DECL_MMQ_CASE_GATE(GGML_TYPE_IQ4_XS);
 // -----------------------------------------
 extern DECL_MMQ_CASE(GGML_TYPE_IQ1_S);
 extern DECL_MMQ_CASE(GGML_TYPE_IQ2_XXS);

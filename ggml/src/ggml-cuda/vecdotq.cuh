@@ -1052,17 +1052,14 @@ static __device__ __forceinline__ float vec_dot_q4_K_q8_1_vdr4(
 // gfx1100 (RDNA3_0) dense Q4_K mmvq VDR (vec_dot_q4_K_q8_1_vdr4_dense); see get_vdr_mmvq_dense() in mmvq.cu
 #define VDR_Q4_K_Q8_1_MMVQ_RDNA3_0 4
 
-// The 32-element dense Q4_K dot product is the default on RDNA3_0.  RDNA4 can opt in at build time for an A/B
-// (-DGGML_HIP_RDNA4_Q4K_DENSE_VDR4, e.g. via CMAKE_HIP_FLAGS); it changes the K partition, so greedy text changes
-// once, and widths stay bit-identical (decode and verify share it).  Device side; the host side is
-// get_vdr_mmvq_dense(), which reads the same build flag.
-#if defined(RDNA3_0) || (defined(RDNA4) && defined(GGML_HIP_RDNA4_Q4K_DENSE_VDR4))
+// The 32-element dense Q4_K dot product is enabled on RDNA3_0, RDNA4, and RDNA2 (escape: -DGGML_HIP_Q4K_DENSE_VDR2).
+// Device side; the host side is get_vdr_mmvq_dense(), which reads the same build flag.
+#if (defined(RDNA3_0) || defined(RDNA4) || defined(RDNA2)) && !defined(GGML_HIP_Q4K_DENSE_VDR2)
 #define GGML_CUDA_Q4K_DENSE_VDR4
 #endif
-// The MoE expert kernel takes it too, in place of vec_dot_q4_K_q8_1_vdr4 (same 32-element layout and VDR): the default
-// on RDNA3_0, a separate build-time opt-in on RDNA4 (-DGGML_HIP_RDNA4_Q4K_MOE_VDR4), with the same caveat on greedy
-// text.  The MoE VDR is 4 either way, so the host side needs nothing.
-#if defined(RDNA3_0) || (defined(RDNA4) && defined(GGML_HIP_RDNA4_Q4K_MOE_VDR4))
+// The MoE expert kernel takes it too, in place of vec_dot_q4_K_q8_1_vdr4 (same 32-element layout and VDR):
+// enabled on RDNA3_0, RDNA4, and RDNA2 (escape: -DGGML_HIP_Q4K_MOE_VDR2).
+#if (defined(RDNA3_0) || defined(RDNA4) || defined(RDNA2)) && !defined(GGML_HIP_Q4K_MOE_VDR2)
 #define GGML_CUDA_Q4K_MOE_VDR4
 #endif
 // The flag only changes device code, but ccache keys HIP objects on the host-side preprocessing (where RDNA4 is
@@ -1319,7 +1316,7 @@ static __device__ __forceinline__ float vec_dot_q5_K_q8_1_vdr4(
 // not a bit-identical rewrite, so it moves the gfx1100 greedy text once).  Whole-kernel A/B: the host's K-split
 // arithmetic reads the same flag in get_vdr_mmvq_dense(), so the two arms never disagree.
 #if (defined(RDNA3_0) && !defined(GGML_HIP_RDNA3_Q5K_DENSE_VDR2)) || \
-    (defined(RDNA4) && defined(GGML_HIP_RDNA4_Q5K_DENSE_VDR4))
+    ((defined(RDNA4) || defined(RDNA2)) && !defined(GGML_HIP_Q5K_DENSE_VDR2))
 #define GGML_CUDA_Q5K_DENSE_VDR4
 #endif
 
@@ -1517,7 +1514,7 @@ static __device__ __forceinline__ float vec_dot_q6_K_q8_1_vdr2(
 // It changes the K partition vs VDR 2, so greedy text changes once; W = 1..8 use the same kernel.
 #define VDR_Q6_K_Q8_1_MMVQ_DENSE4 4
 
-#if defined(RDNA4) && defined(GGML_HIP_RDNA4_Q6K_DENSE_VDR4) && !defined(GGML_HIP_Q6K_DENSE_VDR1)
+#if (defined(RDNA4) || defined(RDNA2)) && !defined(GGML_HIP_Q6K_DENSE_VDR1) && !defined(GGML_HIP_Q6K_DENSE_VDR2)
 #define GGML_CUDA_Q6K_DENSE_VDR4
 #endif
 

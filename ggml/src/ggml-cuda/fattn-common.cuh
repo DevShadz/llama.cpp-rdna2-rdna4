@@ -685,6 +685,16 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, true, oob
     }
 };
 
+static inline bool ggml_cuda_fattn_rdna2_disabled() {
+    static const bool disabled = [] {
+        const char * e = getenv("GGML_CUDA_DISABLE_FATTN_RDNA2");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    return disabled;
+}
+
+static __device__ __align__(16) uint4 ggml_cuda_fattn_zero_u4 = {0u, 0u, 0u, 0u};
+
 template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, bool use_sparse, bool KV_indirection, bool use_swizzle>
 struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oob_check, use_sparse, KV_indirection, use_swizzle, half2, half2> {
     static __device__ __forceinline__ void load(
@@ -726,13 +736,12 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oo
                     break;
                 }
 
-                const __align__(16) half2 zero[cpy_ne] = {{0.0f, 0.0f}};
-                GGML_UNUSED(zero);
+                const half2 * const zero_h2 = reinterpret_cast<const half2 *>(&ggml_cuda_fattn_zero_u4);
 #pragma unroll
                 for (int k0 = k0_start; k0 < k0_stop; k0 += stride_k) {
                     const int k = k0 + (stride_k == warp_size ? threadIdx.x : threadIdx.x % stride_k);
 
-                    const half2 * src;
+                    const half2 * src = zero_h2;
                     if constexpr (use_sparse) {
                         const int64_t i_KV = max(indices[k_VKQ_0 + min(i, i_sup - 1)], 0);
                         src = KV + i_KV*stride_KV + k*cpy_ne;
@@ -765,7 +774,7 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oo
                         // unused.
                         src = KV + int64_t(k_VKQ_0 + i_sup - 1)*stride_KV + k*cpy_ne;
 #else
-                        src = zero;
+                        src = zero_h2;
 #endif // defined(RDNA2)
                     }
 
@@ -824,12 +833,12 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oo
                     break;
                 }
 
-                const __align__(16) half2 zero[h2_per_chunk] = {{0.0f, 0.0f}};
+                const half2 * const zero_h2 = reinterpret_cast<const half2 *>(&ggml_cuda_fattn_zero_u4);
 #pragma unroll
                 for (int k0 = k0_start; k0 < k0_stop; k0 += stride_k) {
                     const int k = k0 + (stride_k == warp_size ? threadIdx.x : threadIdx.x % stride_k);
 
-                    const half2 * src;
+                    const half2 * src = zero_h2;
                     if constexpr (use_sparse) {
                         const int64_t i_KV = max(indices[k_VKQ_0 + min(i, i_sup - 1)], 0);
                         src = KV + i_KV*stride_KV + k*h2_per_chunk;
@@ -845,7 +854,7 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oo
                             src = KV_0 + i*stride_KV + k*h2_per_chunk;
                         }
                     } else {
-                        src = zero;
+                        src = zero_h2;
                     }
 
                     __align__(16) half2 tmp_h2[h2_per_chunk];
@@ -990,7 +999,7 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oo
                     break;
                 }
 
-                const __align__(16) nv_bfloat162 zero[cpy_ne] = {{0.0f, 0.0f}};
+                const nv_bfloat162 * const zero_bf2 = reinterpret_cast<const nv_bfloat162 *>(&ggml_cuda_fattn_zero_u4);
                 (void) 0; // Workaround for nvcc <= 12.6 bug: a discarded if constexpr branch drops a #pragma unroll immediately afterwards.
 #pragma unroll
                 for (int k0 = k0_start; k0 < k0_stop; k0 += stride_k) {
@@ -999,7 +1008,7 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oo
                     const int64_t i_KV = KV_indirection ? (indices ? max(indices[k_VKQ_0 + i], 0) : k_VKQ_0 + i) : k_VKQ_0 + i;
                     ggml_cuda_memcpy_1<cpy_nb>(
                         tile_KV + i*stride_tile + k*cpy_ne,
-                        !oob_check || i < i_sup ? KV + i_KV*stride_KV + k*cpy_ne : zero);
+                        !oob_check || i < i_sup ? KV + i_KV*stride_KV + k*cpy_ne : zero_bf2);
                 }
             }
         };
@@ -1052,12 +1061,12 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oo
                 for (int k0 = k0_start; k0 < k0_stop; k0 += stride_k) {
                     const int k = k0 + (stride_k == warp_size ? threadIdx.x : threadIdx.x % stride_k);
 
-                    const __align__(16) nv_bfloat162 zero[cpy_ne] = {{0.0f, 0.0f}};
+                    const nv_bfloat162 * const zero_bf2 = reinterpret_cast<const nv_bfloat162 *>(&ggml_cuda_fattn_zero_u4);
                     __align__(16) nv_bfloat162 tmp[cpy_ne];
                     __align__(16) half2 tmp_h2[cpy_ne];
                     const int64_t i_KV = KV_indirection ? (indices ? max(indices[k_VKQ_0 + i], 0) : k_VKQ_0 + i) : k_VKQ_0 + i;
                     ggml_cuda_memcpy_1<cpy_nb>(tmp, !oob_check || i < i_sup ?
-                        KV + i_KV*stride_KV + k*cpy_ne : zero);
+                        KV + i_KV*stride_KV + k*cpy_ne : zero_bf2);
 #pragma unroll
                     for (int l = 0; l < cpy_ne; ++l) {
                         tmp_h2[l] = __float22half2_rn(ggml_cuda_cast<float2>(tmp[l]));
@@ -1116,9 +1125,9 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oo
                     const int k = k0 + (stride_k == warp_size ? threadIdx.x : threadIdx.x % stride_k);
 
                     __align__(16) nv_bfloat162 tmp_in[h2_per_chunk];
-                    const __align__(16) nv_bfloat162 zero[h2_per_chunk] = {{0.0f, 0.0f}};
+                    const nv_bfloat162 * const zero_bf2 = reinterpret_cast<const nv_bfloat162 *>(&ggml_cuda_fattn_zero_u4);
                     ggml_cuda_memcpy_1<sizeof(tmp_in)>(
-                        tmp_in, !oob_check || i < i_sup ? KV + int64_t(k_VKQ_0 + i)*stride_KV + k*h2_per_chunk : zero);
+                        tmp_in, !oob_check || i < i_sup ? KV + int64_t(k_VKQ_0 + i)*stride_KV + k*h2_per_chunk : zero_bf2);
 
                     __align__(16) float2 tmp_f2[h2_per_chunk];
 #pragma unroll
