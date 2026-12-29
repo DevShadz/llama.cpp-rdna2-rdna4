@@ -1,3 +1,4 @@
+#include "common-arch.cuh"
 #include "common-context.cuh"
 #include "common-launch.cuh"
 #include "common-rdna-host.cuh"
@@ -234,9 +235,22 @@ static __global__ void dsv4_hc_pre(
     }
 }
 
+// 128-bit non-temporal load for streaming float4 inputs (avoids polluting L2/Infinity Cache with single-use HC buffers).
+#if defined(__clang__)
+using dsv4_v4f32 = float __attribute__((ext_vector_type(4)));
+static __device__ __forceinline__ float4 dsv4_nt_load_f4(const float4 * p) {
+    const dsv4_v4f32 v = __builtin_nontemporal_load((const dsv4_v4f32 *) p);
+    return make_float4(v[0], v[1], v[2], v[3]);
+}
+#else
+static __device__ __forceinline__ float4 dsv4_nt_load_f4(const float4 * p) {
+    return *p;
+}
+#endif
+
 // Vectorized float4 fast path for contiguous inner dimension (sx0=sw0=sd0=1, n_embd%4==0, 16-byte aligned).
 // Eliminates 64-bit integer div/mod per element and uses 128-bit coalesced loads/stores; mathematically bit-exact.
-template <bool gated>
+template <bool gated, int HC_FIXED = 0>
 static __global__ void dsv4_hc_pre_f32_vec4(
         const float * __restrict__ x,
         const float * __restrict__ weights,
@@ -264,25 +278,47 @@ static __global__ void dsv4_hc_pre_f32_vec4(
     float s0, s1, s2, s3;
     if constexpr (gated) {
         const float4 * w4 = (const float4 *) weights + it * sw2_4 + i4;
-        {
-            const float4 xv = x4[0];
-            const float4 wr = w4[0];
-            s0 = dsv4_mul_rn(xv.x, 1.0f / (1.0f + expf(-wr.x)));
-            s1 = dsv4_mul_rn(xv.y, 1.0f / (1.0f + expf(-wr.y)));
-            s2 = dsv4_mul_rn(xv.z, 1.0f / (1.0f + expf(-wr.z)));
-            s3 = dsv4_mul_rn(xv.w, 1.0f / (1.0f + expf(-wr.w)));
-        }
-        for (int ih = 1; ih < hc; ++ih) {
-            const float4 xv = x4[ih * sx1_4];
-            const float4 wr = w4[ih * sw1_4];
-            s0 = dsv4_add_rn(s0, dsv4_mul_rn(xv.x, 1.0f / (1.0f + expf(-wr.x))));
-            s1 = dsv4_add_rn(s1, dsv4_mul_rn(xv.y, 1.0f / (1.0f + expf(-wr.y))));
-            s2 = dsv4_add_rn(s2, dsv4_mul_rn(xv.z, 1.0f / (1.0f + expf(-wr.z))));
-            s3 = dsv4_add_rn(s3, dsv4_mul_rn(xv.w, 1.0f / (1.0f + expf(-wr.w))));
+        if constexpr (HC_FIXED > 0) {
+            // Issue all 2*HC_FIXED 128-bit NT loads up front so DRAM latency overlaps expf() SFU ops.
+            float4 xv[HC_FIXED];
+            float4 wr[HC_FIXED];
+#pragma unroll
+            for (int ih = 0; ih < HC_FIXED; ++ih) {
+                xv[ih] = dsv4_nt_load_f4(x4 + ih * sx1_4);
+                wr[ih] = dsv4_nt_load_f4(w4 + ih * sw1_4);
+            }
+            s0 = dsv4_mul_rn(xv[0].x, 1.0f / (1.0f + expf(-wr[0].x)));
+            s1 = dsv4_mul_rn(xv[0].y, 1.0f / (1.0f + expf(-wr[0].y)));
+            s2 = dsv4_mul_rn(xv[0].z, 1.0f / (1.0f + expf(-wr[0].z)));
+            s3 = dsv4_mul_rn(xv[0].w, 1.0f / (1.0f + expf(-wr[0].w)));
+#pragma unroll
+            for (int ih = 1; ih < HC_FIXED; ++ih) {
+                s0 = dsv4_add_rn(s0, dsv4_mul_rn(xv[ih].x, 1.0f / (1.0f + expf(-wr[ih].x))));
+                s1 = dsv4_add_rn(s1, dsv4_mul_rn(xv[ih].y, 1.0f / (1.0f + expf(-wr[ih].y))));
+                s2 = dsv4_add_rn(s2, dsv4_mul_rn(xv[ih].z, 1.0f / (1.0f + expf(-wr[ih].z))));
+                s3 = dsv4_add_rn(s3, dsv4_mul_rn(xv[ih].w, 1.0f / (1.0f + expf(-wr[ih].w))));
+            }
+        } else {
+            {
+                const float4 xv = dsv4_nt_load_f4(x4);
+                const float4 wr = dsv4_nt_load_f4(w4);
+                s0 = dsv4_mul_rn(xv.x, 1.0f / (1.0f + expf(-wr.x)));
+                s1 = dsv4_mul_rn(xv.y, 1.0f / (1.0f + expf(-wr.y)));
+                s2 = dsv4_mul_rn(xv.z, 1.0f / (1.0f + expf(-wr.z)));
+                s3 = dsv4_mul_rn(xv.w, 1.0f / (1.0f + expf(-wr.w)));
+            }
+            for (int ih = 1; ih < hc; ++ih) {
+                const float4 xv = dsv4_nt_load_f4(x4 + ih * sx1_4);
+                const float4 wr = dsv4_nt_load_f4(w4 + ih * sw1_4);
+                s0 = dsv4_add_rn(s0, dsv4_mul_rn(xv.x, 1.0f / (1.0f + expf(-wr.x))));
+                s1 = dsv4_add_rn(s1, dsv4_mul_rn(xv.y, 1.0f / (1.0f + expf(-wr.y))));
+                s2 = dsv4_add_rn(s2, dsv4_mul_rn(xv.z, 1.0f / (1.0f + expf(-wr.z))));
+                s3 = dsv4_add_rn(s3, dsv4_mul_rn(xv.w, 1.0f / (1.0f + expf(-wr.w))));
+            }
         }
     } else {
         {
-            const float4 xv = x4[0];
+            const float4 xv = dsv4_nt_load_f4(x4);
             const float wv = weights[it * sw1_4];
             s0 = dsv4_mul_rn(xv.x, wv);
             s1 = dsv4_mul_rn(xv.y, wv);
@@ -290,7 +326,7 @@ static __global__ void dsv4_hc_pre_f32_vec4(
             s3 = dsv4_mul_rn(xv.w, wv);
         }
         for (int ih = 1; ih < hc; ++ih) {
-            const float4 xv = x4[ih * sx1_4];
+            const float4 xv = dsv4_nt_load_f4(x4 + ih * sx1_4);
             const float wv = weights[ih * sw0 + it * sw1_4];
             s0 = dsv4_add_rn(s0, dsv4_mul_rn(xv.x, wv));
             s1 = dsv4_add_rn(s1, dsv4_mul_rn(xv.y, wv));
@@ -303,18 +339,16 @@ static __global__ void dsv4_hc_pre_f32_vec4(
     const float v2 = dsv4_mul_rn(scale, s2);
     const float v3 = dsv4_mul_rn(scale, s3);
     if (store_f32) {
-        float * dp = (float *) ((float4 *) dst + it * sd1_4 + i4);
-        GGML_CUDA_NT_STORE(v0, dp + 0);
-        GGML_CUDA_NT_STORE(v1, dp + 1);
-        GGML_CUDA_NT_STORE(v2, dp + 2);
-        GGML_CUDA_NT_STORE(v3, dp + 3);
+        // Coalesced 128-bit cached store: mixed stream (~4 MB) is immediately read by quantize_mmq_q8_1.
+        ((float4 *) dst)[it * sd1_4 + i4] = make_float4(v0, v1, v2, v3);
     }
     if (dst16 != nullptr) {
-        uint16_t * hp = dst16 + (it * sd1_4 + i4) * 4;
-        GGML_CUDA_NT_STORE(dsv4_f2bf(v0), hp + 0);
-        GGML_CUDA_NT_STORE(dsv4_f2bf(v1), hp + 1);
-        GGML_CUDA_NT_STORE(dsv4_f2bf(v2), hp + 2);
-        GGML_CUDA_NT_STORE(dsv4_f2bf(v3), hp + 3);
+        const uint64_t packed =
+            ((uint64_t) dsv4_f2bf(v0)) |
+            ((uint64_t) dsv4_f2bf(v1) << 16) |
+            ((uint64_t) dsv4_f2bf(v2) << 32) |
+            ((uint64_t) dsv4_f2bf(v3) << 48);
+        ((uint64_t *) dst16)[it * sd1_4 + i4] = packed;
     }
 }
 
@@ -469,7 +503,7 @@ void ggml_cuda_op_dsv4_hc_comb(ggml_backend_cuda_context & ctx, ggml_tensor * ds
 }
 
 template <typename T>
-static void dsv4_hc_pre_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_tensor * weights_scale) {
+static void dsv4_hc_pre_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_tensor * weights_scale, bool allow_bf16_src1) {
     const ggml_tensor * x = dst->src[0];
 
     // when fused, read the raw weights from before the MUL -> ADD -> SIGMOID -> SCALE chain
@@ -534,7 +568,9 @@ static void dsv4_hc_pre_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
             dst16 = ggml_cuda_mmb_reserve_auto(ctx, dst, (size_t) ggml_nelements(dst));
         }
         // no MMB copy: leave the mixed stream's BF16 copy for the cuBLAS BF16 GEMMs that read it (router, indexer, beta/alpha)
-        if (dst16 == nullptr && store_f32 && ggml_cuda_bf16_producer_mode() != 0 && ggml_cuda_bf16_src1_cache_on() &&
+        const int cc = ggml_cuda_info().devices[ctx.device].cc;
+        if (allow_bf16_src1 && fast_bf16_hardware_available(cc) && dst16 == nullptr && store_f32 &&
+                ggml_cuda_bf16_producer_mode() != 0 && ggml_cuda_bf16_src1_cache_on() &&
                 dst->view_src == nullptr && ggml_is_contiguous(dst) && n_tokens >= 64 &&
                 nbd0 == sizeof(float) && nbd1 == (size_t) n_embd*sizeof(float)) {
             dst16 = (uint16_t *) ctx.bf16_src1_cache_put(dst, ggml_nelements(dst));
@@ -550,13 +586,21 @@ static void dsv4_hc_pre_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
             const dim3 vgrid((n_embd4 + block_size - 1) / block_size, (unsigned int) n_tokens, 1);
             const ggml_cuda_kernel_launch_params vlp = ggml_cuda_kernel_launch_params(vgrid, block_dims, 0, ctx.stream());
             if (gated) {
-                ggml_cuda_kernel_launch(dsv4_hc_pre_f32_vec4<true>, vlp,
-                    (const float *) xptr, (const float *) wptr, (float *) dst->data, n_embd4, (int) hc,
-                    (int64_t) (nbx1 / 16), (int64_t) (nbx2 / 16),
-                    (int64_t) (nbw0 / sizeof(float)), (int64_t) (nbw1 / 16), (int64_t) (nbw2 / 16),
-                    (int64_t) (nbd1 / 16), scale, dst16, store_f32);
+                if (hc == 4) {
+                    ggml_cuda_kernel_launch(dsv4_hc_pre_f32_vec4<true, 4>, vlp,
+                        (const float *) xptr, (const float *) wptr, (float *) dst->data, n_embd4, (int) hc,
+                        (int64_t) (nbx1 / 16), (int64_t) (nbx2 / 16),
+                        (int64_t) (nbw0 / sizeof(float)), (int64_t) (nbw1 / 16), (int64_t) (nbw2 / 16),
+                        (int64_t) (nbd1 / 16), scale, dst16, store_f32);
+                } else {
+                    ggml_cuda_kernel_launch(dsv4_hc_pre_f32_vec4<true, 0>, vlp,
+                        (const float *) xptr, (const float *) wptr, (float *) dst->data, n_embd4, (int) hc,
+                        (int64_t) (nbx1 / 16), (int64_t) (nbx2 / 16),
+                        (int64_t) (nbw0 / sizeof(float)), (int64_t) (nbw1 / 16), (int64_t) (nbw2 / 16),
+                        (int64_t) (nbd1 / 16), scale, dst16, store_f32);
+                }
             } else {
-                ggml_cuda_kernel_launch(dsv4_hc_pre_f32_vec4<false>, vlp,
+                ggml_cuda_kernel_launch(dsv4_hc_pre_f32_vec4<false, 0>, vlp,
                     (const float *) xptr, (const float *) wptr, (float *) dst->data, n_embd4, (int) hc,
                     (int64_t) (nbx1 / 16), (int64_t) (nbx2 / 16),
                     (int64_t) (nbw0 / sizeof(float)), (int64_t) (nbw1 / sizeof(float)), 0LL,
@@ -577,15 +621,15 @@ static void dsv4_hc_pre_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
             dst16, store_f32);
 }
 
-void ggml_cuda_op_dsv4_hc_pre(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_tensor * weights_scale) {
+void ggml_cuda_op_dsv4_hc_pre(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_tensor * weights_scale, bool allow_bf16_src1) {
     // the fused weights chain is F32 only
     GGML_ASSERT(weights_scale == nullptr || dst->type == GGML_TYPE_F32);
     switch (dst->type) {
         case GGML_TYPE_F32:
-            dsv4_hc_pre_cuda<float>(ctx, dst, weights_scale);
+            dsv4_hc_pre_cuda<float>(ctx, dst, weights_scale, allow_bf16_src1);
             break;
         case GGML_TYPE_BF16:
-            dsv4_hc_pre_cuda<nv_bfloat16>(ctx, dst, nullptr);
+            dsv4_hc_pre_cuda<nv_bfloat16>(ctx, dst, nullptr, false);
             break;
         default:
             GGML_ABORT("unsupported type: %s", ggml_type_name(dst->type));

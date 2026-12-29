@@ -1753,8 +1753,12 @@ static __global__ void __launch_bounds__(512, 1) hc_mix_up_collapse_q8_exact(
         }
     }
 
-    [[maybe_unused]] int   wq[BPR][vdr];
-    [[maybe_unused]] float wd[BPR];
+    [[maybe_unused]] int    wq[BPR][vdr];
+    [[maybe_unused]] float  wd[BPR];
+    [[maybe_unused]] int    q6_vl[4][2];
+    [[maybe_unused]] int    q6_vh[2][2];
+    [[maybe_unused]] int8_t q6_sc[4][2];
+    [[maybe_unused]] float  q6_d = 0.0f;
     if constexpr (!Q6K) {
         const block_q8_0 * wr = (const block_q8_0 *) wv + (int64_t) row*BPR;
 #pragma unroll
@@ -1765,6 +1769,28 @@ static __global__ void __launch_bounds__(512, 1) hc_mix_up_collapse_q8_exact(
             }
             wd[k] = wr[k].d;
         }
+    } else {
+#if !defined(GGML_HIP_Q6K_DENSE_VDR1) && (defined(RDNA4) || defined(RDNA3_0) || defined(RDNA2))
+        // Preload this row's Q6_K super-block before QV quantize + __syncthreads() so the weight fetch
+        // overlaps lo quantization, deduplicating qh (4 vs 8 loads) and d (1 vs 4 loads).
+        const block_q6_K * bq6_K = (const block_q6_K *) wv + row;
+        const int p2 = 2 * p;
+        const int ph = p >> 1;
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            q6_vl[g][0] = get_int_b4(bq6_K->ql, 8*g + p2);
+            q6_vl[g][1] = get_int_b4(bq6_K->ql, 8*g + p2 + 1);
+            const int sc_off = 8*(g >> 1) + 2*(g & 1) + ph;
+            q6_sc[g][0] = bq6_K->scales[sc_off];
+            q6_sc[g][1] = bq6_K->scales[sc_off + 4];
+        }
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            q6_vh[h][0] = get_int_b2(bq6_K->qh, 8*h + p2);
+            q6_vh[h][1] = get_int_b2(bq6_K->qh, 8*h + p2 + 1);
+        }
+        q6_d = __half2float(bq6_K->d);
+#endif
     }
     if constexpr (QV) {
         // hc_mix_down_dots_mt's finisher verbatim, into the block's copy of y_v
@@ -1803,19 +1829,50 @@ static __global__ void __launch_bounds__(512, 1) hc_mix_up_collapse_q8_exact(
         if constexpr (Q6K) {
             static_assert(QI6_K == 32, "16 vdr-2 items per Q6_K super-block");
             float d[4];
+#if defined(GGML_HIP_Q6K_DENSE_VDR1) || !(defined(RDNA4) || defined(RDNA3_0) || defined(RDNA2))
 #pragma unroll
             for (int g = 0; g < 4; ++g) {
                 float acc = 0.0f;
-                // Same Q6_K dot entry point the chain's mmvq dispatch selects on this arch/build:
-                // the HIP VDR2 fast unpack on RDNA3_0/RDNA4, the generic VDR2 form everywhere else
-                // (including RDNA3_5) and under -DGGML_HIP_Q6K_DENSE_VDR1.
-#if defined(GGML_HIP_Q6K_DENSE_VDR1) || !(defined(RDNA4) || defined(RDNA3_0))
                 acc += vec_dot_q6_K_q8_1(wv, &y_s[t*BPR], row, 2*(4*g + p));
-#else
-                acc += vec_dot_q6_K_q8_1_vdr2(wv, &y_s[t*BPR], row, 2*(4*g + p));
-#endif
                 d[g] = acc;
             }
+#else
+            const int i8 = 2 * p;
+#pragma unroll
+            for (int g = 0; g < 4; ++g) {
+                const int bq8_offset = 4*(g >> 1) + (g & 1);
+                const block_q8_1 * b0 = &y_s[t*BPR + bq8_offset + 0];
+                const block_q8_1 * b2 = &y_s[t*BPR + bq8_offset + 2];
+                const int u[4] = {
+                    get_int_b4(b0->qs, i8),
+                    get_int_b4(b2->qs, i8),
+                    get_int_b4(b0->qs, i8 + 1),
+                    get_int_b4(b2->qs, i8 + 1),
+                };
+                const float d8[2] = { __low2float(b0->ds), __low2float(b2->ds) };
+                const int vh_shift = 2 * (g & 1);
+                const int vh0 = q6_vh[g >> 1][0] >> vh_shift;
+                const int vh1 = q6_vh[g >> 1][1] >> vh_shift;
+                float sumf = 0.0f;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const int sc  = (i & 1) ? q6_sc[g][1] : q6_sc[g][0];
+                    const int vl  = (i < 2) ? q6_vl[g][0] : q6_vl[g][1];
+                    const int vh  = (i < 2) ? vh0 : vh1;
+                    const int vil = (vl >> (4*(i & 1))) & 0x0F0F0F0F;
+#if defined(GGML_USE_HIP)
+                    const int vi  = vil | __builtin_amdgcn_perm(0, 0x1000F0E0, (vh >> (4*(i & 1))) & 0x03030303);
+#else
+                    const int vih = ((vh >> (4*(i & 1))) << 4) & 0x30303030;
+                    const int vi  = __vsubss4((vil | vih), 0x20202020);
+#endif
+                    sumf += d8[i & 1] * ggml_cuda_mul_small(ggml_cuda_dp4a(vi, u[i], 0), sc);
+                }
+                float acc = 0.0f;
+                acc += q6_d * sumf;
+                d[g] = acc;
+            }
+#endif
             wa = (d[0] + d[2]) + (d[1] + d[3]);
         } else {
             float d[BPR];
@@ -2774,17 +2831,29 @@ static void ggml_cuda_op_hc_mix_q8(ggml_backend_cuda_context & ctx, ggml_tensor 
     // `-sm tensor` arm that read ~1 % slower with the draft acceptance MOVING (multi-device MTP acceptance is not a
     // reproducible oracle here), while ONE R9700 reads +0.7 % (MTP-3) with bit-identical text and acceptance --
     // WORKLOG.md 261210.020.
-    static const bool hc_pipe_env = [] { const char * e = getenv("GGML_CUDA_HC_MIX_PIPE"); return !e || std::atoi(e); }();
-    const bool hc_pipe = hc_pipe_env && (GGML_CUDA_CC_IS_RDNA3_0(ggml_cuda_info().devices[ctx.device].cc) ||
-                                         GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ctx.device].cc));
+    static const bool hc_pipe_env   = [] { const char * e = getenv("GGML_CUDA_HC_MIX_PIPE"); return !e || std::atoi(e); }();
+    static const bool hc_pipe_rdna2 = [] { const char * e = getenv("GGML_CUDA_HC_MIX_PIPE_RDNA2"); return !e || std::atoi(e); }();
+    static const int  hc_pf_override = [] { const char * e = getenv("GGML_CUDA_HC_PF"); return e ? (std::atoi(e) != 0 ? 1 : 0) : -1; }();
+    const auto & dev_info = ggml_cuda_info().devices[ctx.device];
+    const int    cc_dev   = dev_info.cc;
+    // L2 prefetch blocks (pfc / pf / exact_pf) were sized for 64-CU / 64 MB-cache gfx1201 (32 WGPs).
+    // On <= 16-WGP parts (e.g. RX 9060 XT gfx1200 = 16 WGPs, RX 6700S gfx1032 = 14 WGPs) the extra
+    // prefetch blocks spill combine across dispatch rounds and thrash the smaller L2, so default them off there.
+    const bool hc_pf_env = hc_pf_override >= 0 ? (hc_pf_override != 0) : (dev_info.nsm > 16);
+    const bool hc_pipe = hc_pipe_env && (GGML_CUDA_CC_IS_RDNA3_0(cc_dev) ||
+                                         GGML_CUDA_CC_IS_RDNA4(cc_dev) ||
+                                         (hc_pipe_rdna2 && GGML_CUDA_CC_IS_RDNA2(cc_dev)));
     // Exact Q8_0 down/inject dots (shared by the Q8_0-up and Q6_K-up classes): replay the unfused chain's
     // dense Q8_0 MUL_MAT ksplit nwarps: calc_nwarps_weight(Q8_0, ncols <= 8, table, long_k = K >= 4096, small_m)
-    // gives RDNA4 1 for long K and the 8-warp short-K override below 4096, RDNA3_5 2, RDNA3_0 8 (its Q8_0
-    // small_m band starts at 2048 rows, while the hc_lr rows are 256/320).
-    const int  cc_dev  = ggml_cuda_info().devices[ctx.device].cc;
-    const int  exact_nw = GGML_CUDA_CC_IS_RDNA4(cc_dev) ? (hc_dim >= 4096 ? 1 : 8) :
+    // gives RDNA4 1 for long K (or 4 on <= 16-WGP parts where 4 warps/block improves MLP without prefetch blocks)
+    // and the 8-warp short-K override below 4096, RDNA3_5 2, RDNA3_0 8.
+    static const int exact_nw_rdna4_env = [] { const char * e = getenv("GGML_CUDA_HC_RDNA4_NW"); return e ? std::atoi(e) : 0; }();
+    static const int exact_nw_rdna2_env = [] { const char * e = getenv("GGML_CUDA_HC_RDNA2_NW"); return e ? std::atoi(e) : 0; }();
+    const int  rdna4_long_k_nw = dev_info.nsm <= 16 ? 4 : 1;
+    const int  exact_nw = GGML_CUDA_CC_IS_RDNA4(cc_dev) ? (exact_nw_rdna4_env > 0 ? exact_nw_rdna4_env : (hc_dim >= 4096 ? rdna4_long_k_nw : 8)) :
                           GGML_CUDA_CC_IS_RDNA3_5(cc_dev) ? 2 :
-                          GGML_CUDA_CC_IS_RDNA3_0(cc_dev) ? 8 : 0;
+                          GGML_CUDA_CC_IS_RDNA3_0(cc_dev) ? 8 :
+                          (GGML_CUDA_CC_IS_RDNA2(cc_dev) && exact_nw_rdna2_env > 0) ? exact_nw_rdna2_env : 0;
     const bool exact_q6k = w_up->type == GGML_TYPE_Q6_K && exact_nw > 0 && n_tokens >= 1 && n_tokens <= 8 &&
                            (w_inject == nullptr || w_inject->type == GGML_TYPE_Q8_0);
 
@@ -2836,7 +2905,7 @@ static void ggml_cuda_op_hc_mix_q8(ggml_backend_cuda_context & ctx, ggml_tensor 
     // launch hosts the w_up prefetch instead)
     const bool   kn2          = hc_pipe && comb != nullptr && n_embd == 2048;
     const size_t w_down_bytes = ggml_nbytes(w_down);
-    const bool   pfc          = kn2 && hc_lr == 256 && hc == 4 && w_down_bytes % 16 == 0 &&
+    const bool   pfc          = hc_pf_env && kn2 && hc_lr == 256 && hc == 4 && w_down_bytes % 16 == 0 &&
                                 ((uintptr_t) w_down->data) % 16 == 0 && w_down_bytes/16 < INT_MAX;
     const int    pfc_n = pfc ? (int) (w_down_bytes/16) : 0;
     const int    pfc_x = pfc ? (int) ((pfc_n + n_tokens*1024*HC_PF_K - 1)/(n_tokens*1024*HC_PF_K)) : 0;
@@ -2942,7 +3011,7 @@ static void ggml_cuda_op_hc_mix_q8(ggml_backend_cuda_context & ctx, ggml_tensor 
                              (exact_q8 || (k1 && up_rows));
     const bool   bpr256    = hc_pipe && blocks_down == 256;
     const size_t w_up_bytes = ggml_nbytes(w_up);
-    const bool   pf        = qv && bpr256 && w_up_bytes % 16 == 0 && ((uintptr_t) w_up->data) % 16 == 0 &&
+    const bool   pf        = hc_pf_env && qv && bpr256 && w_up_bytes % 16 == 0 && ((uintptr_t) w_up->data) % 16 == 0 &&
                              w_up_bytes/16 < INT_MAX;
     const int    pf_n      = pf ? (int) (w_up_bytes/16) : 0;
     const int    pf_blocks = pf ? (pf_n + 256*HC_PF_K - 1)/(256*HC_PF_K) : 0;
@@ -2995,7 +3064,7 @@ static void ggml_cuda_op_hc_mix_q8(ggml_backend_cuda_context & ctx, ggml_tensor 
         const bool exact_bpr256 = blocks_down == 256;
         const bool exact_bpr320 = blocks_down == 320;   // Flash-Next n_embd 2560, hc 4: hc_dim 10240
         const size_t ex_w_up_bytes = ggml_nbytes(w_up);
-        const bool   exact_pf = exact_bpr256 && ex_w_up_bytes % 16 == 0 &&
+        const bool   exact_pf = hc_pf_env && exact_bpr256 && ex_w_up_bytes % 16 == 0 &&
                                 ((uintptr_t) w_up->data) % 16 == 0 && ex_w_up_bytes/16 < INT_MAX;
         const int    ex_pf_n      = exact_pf ? (int) (ex_w_up_bytes/16) : 0;
         const int    ex_pf_blocks = exact_pf ? (ex_pf_n + 32*exact_nw*HC_PF_K - 1)/(32*exact_nw*HC_PF_K) : 0;
@@ -3024,6 +3093,7 @@ static void ggml_cuda_op_hc_mix_q8(ggml_backend_cuda_context & ctx, ggml_tensor 
             } } while (0)
         if (exact_nw == 1) { HC_DOWN_EXACT_NW(1); }
         else if (exact_nw == 2) { HC_DOWN_EXACT_NW(2); }
+        else if (exact_nw == 4) { HC_DOWN_EXACT_NW(4); }
         else { HC_DOWN_EXACT_NW(8); }
 #undef HC_DOWN_EXACT_NW
 #undef HC_DOWN_EXACT_BPR

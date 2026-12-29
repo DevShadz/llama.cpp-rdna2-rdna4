@@ -1,10 +1,14 @@
+#include "common-arch.cuh"
 #include "common-context.cuh"
 #include "common-launch.cuh"
 #include "common-reduce.cuh"
 #include "hyperconn.cuh"
 #include "ggml-backend-impl.h"
+#include "mm.cuh"
 #include "mmb.cuh"
+#include "quantize-types.cuh"
 #include "common-rdna-host.cuh"
+#include <cstring>
 
 // Explicitly rounded mul/add: keeps the fused kernels from being contracted into FMAs so that
 // the results match the separate MUL and ADD kernels of the unfused graph bit for bit.
@@ -529,6 +533,149 @@ static __global__ void __launch_bounds__(HC_CN_BLOCK, 1) hc_combine_norm_single_
     }
 }
 
+// Multi-stream single-block combine + grouped RMSNorm for prefill (n_tokens > 1, non-aliased, scalar bit-exact order).
+// Reads block_out ONCE per token instead of HC times (-12 MB/call at n_embd=2048, hc=4, T=512), uses a single block
+// reduction barrier for all HC streams, and streams residual/out_res with NT loads/stores to avoid L2/Infinity Cache thrash.
+// GGML_CUDA_HC_CN_MULTI=0 disables it (restores per-stream hc_combine_norm_f32, bit-identical output).
+static bool hc_cn_multi_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_CUDA_HC_CN_MULTI");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    return on;
+}
+
+static bool hc_cn_mmq_q8_1_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_CUDA_HC_MMQ_Q8_1");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    return on;
+}
+
+template <int HC, int K_ITERS, bool EMIT_Q8_MMQ = false>
+static __global__ void __launch_bounds__(HC_CN_BLOCK, 1) hc_combine_norm_multi_f32(
+        const float * __restrict__ inject, const float * __restrict__ residual,
+        const float * __restrict__ block_out, const float * __restrict__ gamma,
+        float * __restrict__ out_res, float * __restrict__ out_xn,
+        uint16_t * __restrict__ out_xn_bf16, block_q8_1_mmq * __restrict__ out_xn_q8,
+        const bool store_xn_f32,
+        const int n_embd,
+        const float s1, const float b1, const float s2, const float b2, const float eps,
+        const bool nt_xn) {
+    __shared__ float s_sum[HC][32];
+
+    const int t       = blockIdx.x;
+    const int tid     = threadIdx.x;
+    const int warp_id = tid / WARP_SIZE;
+    const int lane_id = tid % WARP_SIZE;
+
+    float w[HC];
+#pragma unroll
+    for (int c = 0; c < HC; ++c) {
+        const float x1 = hc_add_rn(hc_mul_rn(s1, inject[(int64_t) t * HC + c]), b1);
+        const float x2 = hc_sigmoid(x1);
+        w[c] = hc_add_rn(hc_mul_rn(s2, x2), b2);
+    }
+
+    const float * bo_t     = block_out + (int64_t) t * n_embd;
+    const int64_t row_base = (int64_t) t * HC * n_embd;
+    const float * res_t    = residual + row_base;
+    float       * dst_t    = out_res  + row_base;
+
+    float xs[HC][K_ITERS];
+    float tmp[HC];
+#pragma unroll
+    for (int c = 0; c < HC; ++c) {
+        tmp[c] = 0.0f;
+    }
+
+#pragma unroll
+    for (int k = 0; k < K_ITERS; ++k) {
+        const int col = tid + k * HC_CN_BLOCK;
+        if (col < n_embd) {
+            const float bv = bo_t[col];
+#pragma unroll
+            for (int c = 0; c < HC; ++c) {
+                const int64_t off = (int64_t) c * n_embd + col;
+                const float rv = GGML_CUDA_NT_LOAD(res_t + off);
+                const float m  = hc_mul_rn(bv, w[c]);
+                const float xi = hc_add_rn(rv, m);
+                GGML_CUDA_NT_STORE(xi, dst_t + off);
+                xs[c][k] = xi;
+                tmp[c] += xi * xi;
+            }
+        }
+    }
+
+#pragma unroll
+    for (int c = 0; c < HC; ++c) {
+        tmp[c] = warp_reduce_sum(tmp[c]);
+    }
+    if (lane_id == 0) {
+#pragma unroll
+        for (int c = 0; c < HC; ++c) {
+            s_sum[c][warp_id] = tmp[c];
+        }
+    }
+    __syncthreads();
+#pragma unroll
+    for (int c = 0; c < HC; ++c) {
+        tmp[c] = lane_id < HC_CN_BLOCK / WARP_SIZE ? s_sum[c][lane_id] : 0.0f;
+        tmp[c] = warp_reduce_sum(tmp[c]);
+    }
+
+    float    * xn_t = out_xn + row_base;
+    uint16_t * xh_t = out_xn_bf16 ? out_xn_bf16 + row_base : nullptr;
+#pragma unroll
+    for (int c = 0; c < HC; ++c) {
+        const float scale = rsqrtf(tmp[c] / n_embd + eps);
+        const float * g = gamma + (int64_t) c * n_embd;
+#pragma unroll
+        for (int k = 0; k < K_ITERS; ++k) {
+            const int col = tid + k * HC_CN_BLOCK;
+            if (col < n_embd) {
+                const float v = hc_mul_rn(hc_mul_rn(scale, xs[c][k]), g[col]);
+                const int64_t off = (int64_t) c * n_embd + col;
+                if (store_xn_f32) {
+                    if (nt_xn) { GGML_CUDA_NT_STORE(v, xn_t + off); } else { xn_t[off] = v; }
+                }
+                if (xh_t) {
+                    xh_t[off] = hc_f2bf32(v);
+                }
+                if constexpr (EMIT_Q8_MMQ) {
+                    // Bit-exact inline MMQ_Q8_1_DS_LAYOUT_D4 quantization (mirrors quantize_mmq_q8_1):
+                    // each warp holds one exact 32-element sub-block of a 128-element block_q8_1_mmq.
+                    float amax = fabsf(v);
+#pragma unroll
+                    for (int offset = 16; offset > 0; offset >>= 1) {
+                        amax = fmaxf(amax, ggml_cuda_shfl_xor(amax, offset, WARP_SIZE));
+                    }
+                    const float d_inv = 127.0f / amax;
+                    const int8_t qv = (int8_t) roundf(v * d_inv);
+                    const uint32_t b0 = (uint8_t) qv;
+                    const uint32_t b1 = ggml_cuda_shfl_xor(b0, 1, WARP_SIZE);
+                    const uint32_t b2 = ggml_cuda_shfl_xor(b0, 2, WARP_SIZE);
+                    const uint32_t b3 = ggml_cuda_shfl_xor(b1, 2, WARP_SIZE);
+                    const int k_block = c * (n_embd / QK8_1_MMQ) + k * (HC_CN_BLOCK / QK8_1_MMQ) + (warp_id >> 2);
+                    const int sub     = warp_id & 3;
+                    const int64_t ib  = (int64_t) k_block * (int64_t) gridDim.x + t;
+                    if ((lane_id & 3) == 0) {
+                        ((uint32_t *) out_xn_q8[ib].qs)[sub * 8 + (lane_id >> 2)] =
+                            b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+                    }
+                    if (lane_id == 0) {
+                        out_xn_q8[ib].d4[sub] = 1.0f / d_inv;
+                    }
+                }
+            }
+        }
+    }
+    if constexpr (!EMIT_Q8_MMQ) {
+        GGML_UNUSED(out_xn_q8);
+    }
+}
+
 bool ggml_cuda_hc_combine_norm_supported(const ggml_cuda_hc_combine_norm_args & a, const int warp_size) {
     const int64_t n_embd = a.out_res->ne[0];
     const int64_t hc     = a.out_res->ne[1];
@@ -586,6 +733,39 @@ void ggml_cuda_op_hc_combine_norm(ggml_backend_cuda_context & ctx, const ggml_cu
             (float *) a.out_res->data, (float *) a.out_xn->data,
             a.out_xn_bf16, a.store_xn_f32, a.res_in_bf16, a.res_out_bf16, a.blk_in_bf16,
             (int) n_embd, (int) hc, a.block_out_hc, a.s1, a.b1, a.s2, a.b2, a.eps);
+        return;
+    }
+
+    if (hc_cn_multi_enabled() && !ggml_cuda_rms_norm_vec() && n_tokens > 1 && hc == 4 &&
+            !a.block_out_hc && !a.blk_in_bf16 && !a.res_in_bf16 && !a.res_out_bf16 && n_embd <= 3*HC_CN_BLOCK) {
+        const ggml_cuda_kernel_launch_params launch_params(dim3((int) n_tokens, 1, 1), HC_CN_BLOCK, 0, ctx.stream());
+        if (n_embd <= 2*HC_CN_BLOCK) {
+            if (a.out_xn_q8_mmq != nullptr && n_embd == 2*HC_CN_BLOCK) {
+                ggml_cuda_kernel_launch(hc_combine_norm_multi_f32<4, 2, true>, launch_params,
+                    (const float *) a.inject->data, (const float *) a.residual->data,
+                    (const float *) a.block_out->data, (const float *) a.gamma->data,
+                    (float *) a.out_res->data, (float *) a.out_xn->data,
+                    a.out_xn_bf16, (block_q8_1_mmq *) a.out_xn_q8_mmq,
+                    a.store_xn_f32, (int) n_embd,
+                    a.s1, a.b1, a.s2, a.b2, a.eps, hc_cn_nt_store());
+            } else {
+                ggml_cuda_kernel_launch(hc_combine_norm_multi_f32<4, 2, false>, launch_params,
+                    (const float *) a.inject->data, (const float *) a.residual->data,
+                    (const float *) a.block_out->data, (const float *) a.gamma->data,
+                    (float *) a.out_res->data, (float *) a.out_xn->data,
+                    a.out_xn_bf16, (block_q8_1_mmq *) nullptr,
+                    a.store_xn_f32, (int) n_embd,
+                    a.s1, a.b1, a.s2, a.b2, a.eps, hc_cn_nt_store());
+            }
+        } else {
+            ggml_cuda_kernel_launch(hc_combine_norm_multi_f32<4, 3, false>, launch_params,
+                (const float *) a.inject->data, (const float *) a.residual->data,
+                (const float *) a.block_out->data, (const float *) a.gamma->data,
+                (float *) a.out_res->data, (float *) a.out_xn->data,
+                a.out_xn_bf16, (block_q8_1_mmq *) nullptr,
+                a.store_xn_f32, (int) n_embd,
+                a.s1, a.b1, a.s2, a.b2, a.eps, hc_cn_nt_store());
+        }
         return;
     }
 
@@ -829,13 +1009,112 @@ void ggml_cuda_hc_combine_norm_set_bf16(ggml_backend_cuda_context & ctx, ggml_cu
     }
 }
 
+// Check whether any downstream MUL_MAT in cgraph consumes `root` via a BF16-compute GEMM (or MMB) that
+// actually reads ctx.bf16_src1_cache. Avoids writing dead BF16 activation copies on quantized GGUFs and on
+// architectures without fast BF16 hardware (RDNA2).
+bool ggml_cuda_tensor_wants_bf16_src1(
+        const ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int start_idx, const ggml_tensor * root) {
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    static const bool force_bf16 = [] {
+        const char * e = getenv("GGML_CUDA_CUBLAS_COMPUTE_TYPE");
+        return e != nullptr && (strcmp(e, "bf16") == 0 || strcmp(e, "BF16") == 0);
+    }();
+    if (!force_bf16 && !fast_bf16_hardware_available(cc)) {
+        return false;
+    }
+    if (cgraph == nullptr) {
+        return true;
+    }
+    auto root_of = [](const ggml_tensor * t) {
+        while (t != nullptr && t->view_src != nullptr) {
+            t = t->view_src;
+        }
+        return t;
+    };
+    const bool rdna4_kq = GGML_CUDA_CC_IS_RDNA4(cc) && ggml_cuda_rdna4_kquant_cublas();
+    const bool mmb_on   = ggml_cuda_mmb_active();
+    const bool pref32   = ggml_cuda_info().devices[ctx.device].prefer_fp32_acc;
+    const int  limit    = std::min(cgraph->n_nodes, start_idx + 40);
+    for (int k = start_idx + 1; k < limit; ++k) {
+        const ggml_tensor * t = cgraph->nodes[k];
+        if (t->op != GGML_OP_MUL_MAT || t->src[0] == nullptr || t->src[1] == nullptr) {
+            continue;
+        }
+        if (root_of(t->src[1]) != root) {
+            continue;
+        }
+        const ggml_type wtype = t->src[0]->type;
+        if (force_bf16 || wtype == GGML_TYPE_BF16 || wtype == GGML_TYPE_F8_E4M3 || pref32 || mmb_on) {
+            return true;
+        }
+        if (rdna4_kq && (wtype == GGML_TYPE_Q4_K || wtype == GGML_TYPE_Q6_K)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void ggml_cuda_hc_combine_norm_set_q8_mmq(
+        ggml_backend_cuda_context & ctx, ggml_cuda_hc_combine_norm_args & args,
+        const ggml_cgraph * cgraph, int start_idx) {
+    if (!hc_cn_mmq_q8_1_enabled() || !hc_cn_multi_enabled() || ggml_cuda_rms_norm_vec() ||
+            args.single_block || args.block_out_hc || args.blk_in_bf16 || args.res_in_bf16 ||
+            args.res_out_bf16 || !args.store_xn_f32 || args.out_xn_bf16 != nullptr || cgraph == nullptr) {
+        return;
+    }
+    const ggml_tensor * xn = args.out_xn;
+    const int64_t n_embd   = args.out_res->ne[0];
+    const int64_t hc       = args.out_res->ne[1];
+    const int64_t n_tokens = args.out_res->ne[2] * args.out_res->ne[3];
+    const int64_t hc_dim   = n_embd * hc;
+    if (hc != 4 || n_embd != 2*HC_CN_BLOCK || n_tokens <= 8 || xn->view_src != nullptr ||
+            !ggml_is_contiguous(xn) || (hc_dim % MATRIX_ROW_PADDING) != 0) {
+        return;
+    }
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    auto root_of = [](const ggml_tensor * t) {
+        while (t != nullptr && t->view_src != nullptr) {
+            t = t->view_src;
+        }
+        return t;
+    };
+    bool wants_d4 = false;
+    const int limit = std::min(cgraph->n_nodes, start_idx + 24);
+    for (int k = start_idx + 1; k < limit; ++k) {
+        const ggml_tensor * t = cgraph->nodes[k];
+        if (t->op != GGML_OP_MUL_MAT || t->src[0] == nullptr || t->src[1] == nullptr) {
+            continue;
+        }
+        if (root_of(t->src[1]) != xn || t->src[1]->data != xn->data) {
+            continue;
+        }
+        const ggml_type wtype = t->src[0]->type;
+        if (t->src[1]->ne[0] == hc_dim && t->src[1]->ne[1] == n_tokens &&
+                t->src[1]->ne[2] == 1 && t->src[1]->ne[3] == 1 &&
+                ggml_is_quantized(wtype) && wtype != GGML_TYPE_TQ1_0 && wtype != GGML_TYPE_TQ2_0 &&
+                wtype != GGML_TYPE_NVFP4 && wtype != GGML_TYPE_MXFP4 &&
+                mmq_get_q8_1_ds_layout(wtype, cc) == MMQ_Q8_1_DS_LAYOUT_D4) {
+            wants_d4 = true;
+            break;
+        }
+    }
+    if (!wants_d4) {
+        return;
+    }
+    args.out_xn_q8_mmq = ggml_cuda_mmq_q8_1_cache_put_d4(ctx, xn, hc_dim, n_tokens, 1, 1);
+}
+
 // Multi-token combine+norm whose xn feeds the cuBLAS BF16 hc GEMMs (MMB does not take BF16 weights on every arch):
 // write the BF16 copy of xn in the same pass, as the cached BF16 src1 of the GEMMs that follow (bf16_src1_cache).
 // hc_f2bf32 rounds to nearest even like the conversion it replaces, and the F32 xn is still stored for dsv4_hc_pre.
-void ggml_cuda_hc_combine_norm_set_bf16_src1(ggml_backend_cuda_context & ctx, ggml_cuda_hc_combine_norm_args & args) {
+void ggml_cuda_hc_combine_norm_set_bf16_src1(
+        ggml_backend_cuda_context & ctx, ggml_cuda_hc_combine_norm_args & args,
+        const ggml_cgraph * cgraph, int start_idx) {
     const ggml_tensor * xn = args.out_xn;
-    if (args.out_xn_bf16 != nullptr || !args.store_xn_f32 || !ggml_cuda_bf16_src1_cache_on() ||
-            xn->view_src != nullptr || !ggml_is_contiguous(xn) || xn->ne[2]*xn->ne[3] < 64) {
+    if (args.out_xn_bf16 != nullptr || !args.store_xn_f32 || ggml_cuda_bf16_producer_mode() == 0 ||
+            !ggml_cuda_bf16_src1_cache_on() ||
+            xn->view_src != nullptr || !ggml_is_contiguous(xn) || xn->ne[2]*xn->ne[3] < 64 ||
+            !ggml_cuda_tensor_wants_bf16_src1(ctx, cgraph, start_idx, xn)) {
         return;
     }
     args.out_xn_bf16 = (uint16_t *) ctx.bf16_src1_cache_put(xn, ggml_nelements(xn));
@@ -1069,7 +1348,8 @@ int ggml_cuda_hc_combine_norm_try_fuse(ggml_backend_cuda_context & ctx, const gg
                                     if (alias_ok && supp && canf) {
                                         if (!bf16_stream) {
                                             ggml_cuda_hc_combine_norm_set_bf16(ctx, args);
-                                            ggml_cuda_hc_combine_norm_set_bf16_src1(ctx, args);
+                                            ggml_cuda_hc_combine_norm_set_bf16_src1(ctx, args, cgraph, g);
+                                            ggml_cuda_hc_combine_norm_set_q8_mmq(ctx, args, cgraph, g);
                                         }
                                         // The base copy is made AFTER the set_bf16*() pushes so that it is the
                                         // newest pool block (see the note above), and killed after the launch.
@@ -1286,7 +1566,8 @@ int ggml_cuda_hc_combine_norm_try_fuse(ggml_backend_cuda_context & ctx, const gg
                             const bool canf = ggml_can_fuse_subgraph_ext(cgraph, idxs, count, ops, out_nodes, 2);
                             if (alias_ok && supp && canf) {
                                 ggml_cuda_hc_combine_norm_set_bf16(ctx, args);
-                                ggml_cuda_hc_combine_norm_set_bf16_src1(ctx, args);
+                                ggml_cuda_hc_combine_norm_set_bf16_src1(ctx, args, cgraph, g);
+                                ggml_cuda_hc_combine_norm_set_q8_mmq(ctx, args, cgraph, g);
                                 ggml_cuda_op_hc_combine_norm(ctx, args);
                                 return g - i;
                             }

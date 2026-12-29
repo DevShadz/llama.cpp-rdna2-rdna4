@@ -1406,17 +1406,25 @@ static __global__ void quantize_mmq_q8_1_swiglu(
     const int64_t up_base = token * up_st + slot * up_s1;
 
     ggml_cuda_pdl_sync();
-    float values[4];
+    float4 xi;
+    if (i0 < ne00 && ((gate_base | up_base) & 3) == 0) {
+        const float4 g = ((const float4 *) gate)[(gate_base + i0) / 4];
+        const float4 u = ((const float4 *) up)[(up_base + i0) / 4];
+        xi = make_float4(
+            ggml_cuda_op_silu_single(g.x) * u.x,
+            ggml_cuda_op_silu_single(g.y) * u.y,
+            ggml_cuda_op_silu_single(g.z) * u.z,
+            ggml_cuda_op_silu_single(g.w) * u.w);
+    } else if (i0 < ne00) {
+        float values[4];
 #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        if (i0 + i < ne00) {
-            volatile float value = ggml_cuda_op_silu_single(gate[gate_base + i0 + i]) * up[up_base + i0 + i];
-            values[i] = value;
-        } else {
-            values[i] = 0.0f;
+        for (int i = 0; i < 4; ++i) {
+            values[i] = ggml_cuda_op_silu_single(gate[gate_base + i0 + i]) * up[up_base + i0 + i];
         }
+        xi = make_float4(values[0], values[1], values[2], values[3]);
+    } else {
+        xi = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     }
-    const float4 xi = make_float4(values[0], values[1], values[2], values[3]);
 
     float amax = fabsf(xi.x);
     amax = fmaxf(amax, fabsf(xi.y));

@@ -311,7 +311,8 @@ bool ggml_cuda_router_topk_moe_ok(const ggml_backend_cuda_context & ctx, const g
     // than the two (Qwen3.6-35B-A3B tg128 about -1 % on R9700).  Padded past the stall (ggml_cuda_op_router_topk_moe) it
     // wins (Qwen4-35B-A3B Q4_K_M, 2 x R9700 -sm tensor, tg128 +0.5..1.0 %), so it stays off only where the launch would
     // not pad (GGML_CUDA_GRID_STALL_PAD=0).
-    if (GGML_CUDA_CC_IS_RDNA4(dev.cc) && x->ne[1] > 128 && !force &&
+    static const bool router_topk_rdna4 = [] { const char * e = getenv("GGML_CUDA_ROUTER_TOPK_RDNA4"); return e == nullptr || atoi(e) != 0; }();
+    if (GGML_CUDA_CC_IS_RDNA4(dev.cc) && x->ne[1] > 128 && !force && !router_topk_rdna4 &&
             !ggml_cuda_grid_stall_pad(dim3((unsigned) x->ne[1], 1, 1), dim3(WARP_SIZE, TOPK_MOE_ROWS_PER_BLOCK, 1),
                                       nullptr, 1, /*quiet =*/ true)) {
         return false;
@@ -352,6 +353,17 @@ void ggml_cuda_router_topk_moe_prepare(ggml_backend_cuda_context &     ctx,
     L.config = topk_moe_make_config(args, denom, L.clamp_val);
 
     topk_moe_trace(true, router, denom, args);
+
+    // Multi-row router blocks (GGML_CUDA_ROUTER_TOPK_RPB=1|4|8, default 8 on RDNA2/RDNA4):
+    // cuts global atomicAdd contention on r_cnt and y loads by 8x (256->32 blocks on 256-expert models).
+    static const int rpb_env = [] { const char * e = getenv("GGML_CUDA_ROUTER_TOPK_RPB"); return e ? atoi(e) : -1; }();
+    const int cc_rt = ggml_cuda_info().devices[ctx.device].cc;
+    int rpb = (rpb_env == 1 || rpb_env == 4 || rpb_env == 8)
+        ? rpb_env
+        : ((GGML_CUDA_CC_IS_RDNA2(cc_rt) || GGML_CUDA_CC_IS_RDNA4(cc_rt)) && n_experts >= 64 ? 8 : 1);
+    if (n_experts % rpb != 0) {
+        rpb = 1;
+    }
 
     // the last slot of the MoE reduction counters: the down + reduction fold uses at most GGML_CUDA_MOE_RED_CNT - 1
     L.cnt = ctx.moe_red_counters() + GGML_CUDA_MOE_RED_CNT - 1;

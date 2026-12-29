@@ -65,6 +65,7 @@ struct ggml_cuda_hc_combine_norm_args {
     // arithmetic is unchanged when a pointer is null.  The F32 tensor metadata is kept; the kernel
     // reads/writes the BF16 bytes in place over the same buffer.
     uint16_t *          out_xn_bf16   = nullptr;  // separate BF16 copy of out_xn (always written when non-null)
+    void *              out_xn_q8_mmq = nullptr;  // separate block_q8_1_mmq (D4) copy of out_xn for downstream MMQ
     bool                store_xn_f32  = true;     // false: out_xn's F32 bytes are dead (all consumers read the BF16 copy)
     const uint16_t *    res_in_bf16   = nullptr;  // `residual` is BF16 in place (marked bf16-only)
     uint16_t *          res_out_bf16  = nullptr;  // write out_res as BF16 in place (marked bf16-only)
@@ -74,9 +75,18 @@ struct ggml_cuda_hc_combine_norm_args {
 bool ggml_cuda_hc_combine_norm_supported(const ggml_cuda_hc_combine_norm_args & args, int warp_size);
 void ggml_cuda_op_hc_combine_norm(ggml_backend_cuda_context & ctx, const ggml_cuda_hc_combine_norm_args & args);
 
+bool ggml_cuda_tensor_wants_bf16_src1(const ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int start_idx, const ggml_tensor * root);
+void ggml_cuda_mmq_q8_1_cache_clear(ggml_backend_cuda_context & ctx);
+void * ggml_cuda_mmq_q8_1_cache_get(
+        ggml_backend_cuda_context & ctx, const ggml_tensor * root, int ds_layout,
+        int64_t ne10, int64_t ne10_padded, int64_t ne11, int64_t ne12, int64_t ne13,
+        int64_t s11, int64_t s12, int64_t s13, size_t nbytes_data, size_t nbytes_needed, bool & found);
+void * ggml_cuda_mmq_q8_1_cache_put_d4(
+        ggml_backend_cuda_context & ctx, const ggml_tensor * root,
+        int64_t ne10, int64_t ne11, int64_t ne12, int64_t ne13);
 bool ggml_cuda_hc_combine_norm_identify(const ggml_cgraph * cgraph, const int i, ggml_cuda_hc_combine_norm_args & args);
 void ggml_cuda_hc_combine_norm_set_bf16(ggml_backend_cuda_context & ctx, ggml_cuda_hc_combine_norm_args & args);
-void ggml_cuda_hc_combine_norm_set_bf16_src1(ggml_backend_cuda_context & ctx, ggml_cuda_hc_combine_norm_args & args);
+void ggml_cuda_hc_combine_norm_set_bf16_src1(ggml_backend_cuda_context & ctx, ggml_cuda_hc_combine_norm_args & args, const ggml_cgraph * cgraph = nullptr, int start_idx = 0);
 int  ggml_cuda_hc_combine_norm_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
 
 int ggml_cuda_hc_gate_mix_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);

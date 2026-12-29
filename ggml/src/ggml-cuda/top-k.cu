@@ -548,6 +548,215 @@ static void top_k_filter_cuda(
 }
 #endif // GGML_USE_HIP
 
+// R199: the k <= 64 largest of a vocabulary-sized row (e.g. logit top-k) in two launches instead of the
+// ten of the radix select. The first takes the maximum of every block of 128 columns; the k best maxima
+// name k blocks (ties: lowest blocks), and no other block can hold one of the k largest values, so the
+// second launch (one 1024-thread workgroup per row) searches those blocks only. Matches radix select ties.
+constexpr int TOP_K_ROW_BLOCK  = 1024;
+constexpr int TOP_K_MAX_BLOCK  = 128;
+constexpr int TOP_K_BLOCKS_MAX = 64;
+
+static __device__ __forceinline__ int top_k_row_warp_scan(int v, const int lane) {
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+#pragma unroll
+    for (int offset = 1; offset < warp_size; offset <<= 1) {
+        const int n = ggml_cuda_shfl_up(v, offset, warp_size);
+        if (lane >= offset) {
+            v += n;
+        }
+    }
+    return v;
+}
+
+static __global__ void top_k_block_max(const float * __restrict__ src, uint32_t * __restrict__ max_key, const int ncols, const int nb) {
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    constexpr int PER_WARP  = 4;
+    const int lane = threadIdx.x;
+    const float * x = src + (int64_t) blockIdx.y * ncols;
+#pragma unroll
+    for (int i = 0; i < PER_WARP; ++i) {
+        const int b = (blockIdx.x * blockDim.y + threadIdx.y) * PER_WARP + i;
+        uint32_t m = 0;
+#pragma unroll
+        for (int j = 0; j < TOP_K_MAX_BLOCK / warp_size; ++j) {
+            const int col = b * TOP_K_MAX_BLOCK + j * warp_size + lane;
+            m = max(m, col < ncols ? top_k_float_to_ordered(x[col]) : 0u);
+        }
+#pragma unroll
+        for (int o = warp_size / 2; o > 0; o >>= 1) {
+            m = max(m, ggml_cuda_shfl_xor(m, o, warp_size));
+        }
+        if (lane == 0 && b < nb) {
+            max_key[(int64_t) blockIdx.y * nb + b] = m;
+        }
+    }
+}
+
+template <int KPT>
+static __device__ __forceinline__ uint32_t top_k_kth_key(const uint32_t (&key)[KPT], const int k, int * cnt) {
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    if (threadIdx.x < 3) {
+        cnt[threadIdx.x] = 0;
+    }
+    __syncthreads();
+    uint32_t t_key = 0;
+    int      slot  = 0;
+#pragma unroll 1
+    for (int bit = 31; bit >= 0; --bit) {
+        const uint32_t cand = t_key | (1u << bit);
+        int c = 0;
+#pragma unroll
+        for (int j = 0; j < KPT; ++j) {
+            c += ggml_cuda_popc(ggml_cuda_ballot(key[j] >= cand));
+        }
+        if (threadIdx.x % warp_size == 0 && c != 0) {
+            atomicAdd(&cnt[slot], c);
+        }
+        __syncthreads();
+        if (cnt[slot] >= k) {
+            t_key = cand;
+        }
+        if (threadIdx.x == 0) {
+            cnt[(slot + 2) % 3] = 0;
+        }
+        slot = (slot + 1) % 3;
+    }
+    __syncthreads();
+    return t_key;
+}
+
+static __device__ __forceinline__ int top_k_block_scan(const int v, int * wsum, int & total) {
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    const int lane = threadIdx.x % warp_size;
+    const int warp = threadIdx.x / warp_size;
+    const int s    = top_k_row_warp_scan(v, lane);
+    __syncthreads();
+    if (lane == warp_size - 1) {
+        wsum[warp] = s;
+    }
+    __syncthreads();
+    const int ws = top_k_row_warp_scan(wsum[lane], lane);
+    total = ggml_cuda_shfl(ws, warp_size - 1, warp_size);
+    return s - v + (warp > 0 ? ggml_cuda_shfl(ws, warp - 1, warp_size) : 0);
+}
+
+template <int KPT, typename F>
+static __device__ __forceinline__ void top_k_take(const uint32_t (&key)[KPT], const bool (&valid)[KPT], const uint32_t t_key, const int k,
+        int * wsum, int * out, F && name) {
+    int v = 0;
+#pragma unroll
+    for (int j = 0; j < KPT; ++j) {
+        v += valid[j] ? (key[j] > t_key) + ((key[j] == t_key) << 16) : 0;
+    }
+    int total = 0;
+    const int s         = top_k_block_scan(v, wsum, total);
+    const int n_greater = total & 0xFFFF;
+    const bool all_ties = (total >> 16) == k - n_greater;
+    int pg = s & 0xFFFF;
+    int pt = n_greater + (s >> 16);
+#pragma unroll
+    for (int j = 0; j < KPT; ++j) {
+        if (valid[j] && key[j] > t_key) {
+            out[pg++] = name(j);
+        } else if (valid[j] && key[j] == t_key && all_ties) {
+            out[pt++] = name(j);
+        }
+    }
+    if (all_ties) {
+        return;
+    }
+    int base = n_greater;
+#pragma unroll 1
+    for (int j = 0; j < KPT && base < k; ++j) {
+        const bool tie = valid[j] && key[j] == t_key;
+        int n = 0;
+        const int q = base + top_k_block_scan(tie, wsum, n);
+        if (tie && q < k) {
+            out[q] = name(j);
+        }
+        base += n;
+    }
+}
+
+template <int KB>
+static __global__ void __launch_bounds__(TOP_K_ROW_BLOCK) top_k_blocks_row(const float * __restrict__ src, const uint32_t * __restrict__ max_key,
+        int * __restrict__ dst, const int ncols, const int nb, const int k) {
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    if constexpr (warp_size != 32) {
+        GGML_UNUSED_VARS(src, max_key, dst, ncols, nb, k);
+        NO_DEVICE_CODE;
+        return;
+    }
+    constexpr int KPT = TOP_K_BLOCKS_MAX * TOP_K_MAX_BLOCK / TOP_K_ROW_BLOCK;
+    __shared__ int cnt[3];
+    __shared__ int wsum[32];
+    __shared__ int found[TOP_K_BLOCKS_MAX];
+    __shared__ int block[TOP_K_BLOCKS_MAX];
+    const int     tid = threadIdx.x;
+    const float * x   = src + (int64_t) blockIdx.x * ncols;
+
+    {
+        uint32_t key[KB];
+        bool     valid[KB];
+#pragma unroll
+        for (int j = 0; j < KB; ++j) {
+            const int b = j * TOP_K_ROW_BLOCK + tid;
+            valid[j] = b < nb;
+            key[j]   = valid[j] ? max_key[(int64_t) blockIdx.x * nb + b] : 0u;
+        }
+        const uint32_t t = top_k_kth_key(key, k, cnt);
+        top_k_take(key, valid, t, k, wsum, found, [&](int j) { return j * TOP_K_ROW_BLOCK + tid; });
+        __syncthreads();
+    }
+    if (tid < k) {
+        int r = 0;
+        for (int j = 0; j < k; ++j) {
+            r += found[j] < found[tid];
+        }
+        block[r] = found[tid];
+    }
+    __syncthreads();
+
+    uint32_t key[KPT];
+    int      col[KPT];
+    bool     valid[KPT];
+#pragma unroll
+    for (int j = 0; j < KPT; ++j) {
+        const int p = j * TOP_K_ROW_BLOCK + tid;
+        const int b = p / TOP_K_MAX_BLOCK;
+        col[j]   = b < k ? block[b] * TOP_K_MAX_BLOCK + p % TOP_K_MAX_BLOCK : ncols;
+        valid[j] = col[j] < ncols;
+        key[j]   = valid[j] ? top_k_float_to_ordered(x[col[j]]) : 0u;
+    }
+    const uint32_t t = top_k_kth_key(key, k, cnt);
+    top_k_take(key, valid, t, k, wsum, dst + (int64_t) blockIdx.x * k, [&](int j) { return col[j]; });
+}
+
+// GGML_CUDA_TOP_K_BLOCKS=0 goes back to the radix select
+static bool top_k_blocks_ok(const int device, const int64_t ncols, const int64_t k) {
+    static const bool enabled = [] {
+        const char * e = getenv("GGML_CUDA_TOP_K_BLOCKS");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    return enabled && k >= 1 && k <= TOP_K_BLOCKS_MAX && ncols > 16384 &&
+           ncols <= 4 * TOP_K_ROW_BLOCK * TOP_K_MAX_BLOCK &&
+           ggml_cuda_info().devices[device].warp_size == 32;
+}
+
+static void top_k_blocks_cuda(ggml_cuda_pool & pool, const float * src, int * dst, const int ncols, const int nrows, const int k,
+        cudaStream_t stream) {
+    const int nb = (ncols + TOP_K_MAX_BLOCK - 1) / TOP_K_MAX_BLOCK;
+    ggml_cuda_pool_alloc<uint32_t> max_key(pool, (size_t) nrows * nb);
+    const dim3 block(32, 8);
+    top_k_block_max<<<dim3((nb + 31) / 32, nrows), block, 0, stream>>>(src, max_key.get(), ncols, nb);
+    if (nb <= 2 * TOP_K_ROW_BLOCK) {
+        top_k_blocks_row<2><<<nrows, TOP_K_ROW_BLOCK, 0, stream>>>(src, max_key.get(), dst, ncols, nb, k);
+    } else {
+        top_k_blocks_row<4><<<nrows, TOP_K_ROW_BLOCK, 0, stream>>>(src, max_key.get(), dst, ncols, nb, k);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
 static void top_k_radix_cuda(
         ggml_cuda_pool & pool,
         const float * src, int * dst, int ncols, int64_t nrows, int k, cudaStream_t stream) {
@@ -707,6 +916,12 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
             top_k_argsort_cuda(pool, src0_d, dst_d, ncols, nrows, k, false, stream);
             return;
         }
+    }
+
+    // R199: 2-launch block-max top-k for vocab-sized rows (k <= 64, wave32)
+    if (top_k_blocks_ok(device, ncols, k)) {
+        top_k_blocks_cuda(pool, src0_d, dst_d, (int) ncols, (int) nrows, (int) k, stream);
+        return;
     }
 
     if (nrows > GGML_CUDA_TOP_K_NROWS_THRESHOLD) {

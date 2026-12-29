@@ -17,7 +17,10 @@ struct gdn_ng_args {
     float         eps;
     block_q8_1 *  y;        // the ssm_out matmul's Q8_1 input (its quantize-cache entry)
     int64_t       row_len;  // that matmul's src1 row length
+    bool          silu;     // false = SIGMOID (qwen4exp), true = SILU (qwen35/qwen3next)
 };
+
+void ggml_cuda_gdn_ng_set_silu(bool silu);
 
 // rms_norm's `tmp += x*x` from 0 for a column value
 static __device__ __forceinline__ float gdn_ng_sq(const float xi) {
@@ -32,9 +35,13 @@ static __device__ __forceinline__ float gdn_ng_scale(const float sum, const floa
     return rsqrtf(mean + eps);
 }
 
-// unary.cu's op_sigmoid
+// unary.cu's op_sigmoid / op_silu
 static __device__ __forceinline__ float gdn_ng_sigmoid(const float x) {
     return 1.0f / (1.0f + expf(-x));
+}
+
+static __device__ __forceinline__ float gdn_ng_silu(const float x) {
+    return x / (1.0f + expf(-x));
 }
 
 // column col of row r: (scale * x) * w gated by op(z), and its share of the row's Q8_1 block (one warp = one block)

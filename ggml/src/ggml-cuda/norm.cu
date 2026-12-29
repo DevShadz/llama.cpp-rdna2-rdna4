@@ -2771,7 +2771,7 @@ static __global__ void dsv4_hc_post_rms_f32(
 }
 
 bool ggml_cuda_op_dsv4_hc_post_rms_fused(ggml_backend_cuda_context & ctx, ggml_tensor * hc_post,
-        const ggml_tensor * rms, ggml_tensor * mul) {
+        const ggml_tensor * rms, ggml_tensor * mul, bool allow_bf16_src1) {
     constexpr int block_size = 1024;
     const ggml_tensor * x        = hc_post->src[0];
     const ggml_tensor * residual = hc_post->src[1];
@@ -2805,7 +2805,9 @@ bool ggml_cuda_op_dsv4_hc_post_rms_fused(ggml_backend_cuda_context & ctx, ggml_t
         dst16 = ggml_cuda_mmb_reserve_auto(ctx, mul, (size_t) ggml_nelements(mul));
     }
     // no MMB copy: leave xn's BF16 copy for the cuBLAS BF16 hc_down GEMM that follows (same gates as its lookup)
-    if (dst16 == nullptr && store_f32 && ggml_cuda_bf16_producer_mode() != 0 && ggml_cuda_bf16_src1_cache_on() &&
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    if (allow_bf16_src1 && fast_bf16_hardware_available(cc) && dst16 == nullptr && store_f32 &&
+            ggml_cuda_bf16_producer_mode() != 0 && ggml_cuda_bf16_src1_cache_on() &&
             mul->view_src == nullptr && ggml_nrows(mul) / hc >= 64) {
         dst16 = (uint16_t *) ctx.bf16_src1_cache_put(mul, ggml_nelements(mul));
     }
