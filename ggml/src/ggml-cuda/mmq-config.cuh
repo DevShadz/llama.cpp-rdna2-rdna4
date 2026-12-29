@@ -322,8 +322,8 @@ static constexpr __device__ int ggml_cuda_mmq_get_rows_per_warp(ggml_type type, 
 }
 
 static constexpr __host__ __device__ bool ggml_cuda_mmq_rdna2_direct_y(ggml_type type) {
-    GGML_UNUSED(type);
-    return false; // disabled temporarily until sram_stride direct-Y fast path is ported onto r685 unified mmq-vec-dot.cuh
+    return type == GGML_TYPE_Q8_0 || type == GGML_TYPE_IQ4_XS || type == GGML_TYPE_IQ4_NL ||
+           type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K   || type == GGML_TYPE_Q6_K;
 }
 
 static __device__ __forceinline__ void ggml_cuda_mmq_lds_barrier() {

@@ -16,6 +16,245 @@
 
 #include "topk-moe-dev.cuh"
 
+// Multi-row F32 1-token router + top-k kernel (self-contained in topk-moe.cu so topk-moe-dev.cuh /
+// topk-moe-body.inc / topk-moe.cuh stay untouched and mmvq.cu does not recompile).
+// router_rpb rows per 256-thread block share y in registers and cut global atomicAdd contention on r_cnt
+// and y loads by router_rpb x (e.g. 256 -> 32 blocks on 256-expert models).
+template <int n_experts, int router_rpb>
+__launch_bounds__(TOPK_MOE_ROWS_PER_BLOCK * ggml_cuda_get_physical_warp_size(), 1)
+__global__ void topk_moe_router_rpb_cuda(const float *         logits,
+                                         float *               weights,
+                                         int32_t *             ids,
+                                         const int             n_expert_used,
+                                         const float           clamp_val,
+                                         const float           scale_val,
+                                         const topk_moe_config config,
+                                         const float *         r_x,
+                                         const float *         r_y,
+                                         const int             r_ncols2,
+                                         const int64_t         r_stride_row,
+                                         int *                 r_cnt) {
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    static_assert(TOPK_MOE_ROWS_PER_BLOCK * WARP_SIZE == 256, "the router row is mul_mat_vec_f's 256-thread block");
+    static_assert(router_rpb >= 2 && router_rpb <= TOPK_MOE_ROWS_PER_BLOCK && (n_experts % router_rpb == 0),
+                  "router_rpb must divide n_experts and fit in warps per block");
+
+    ggml_cuda_pdl_sync();
+    constexpr int block_size = TOPK_MOE_ROWS_PER_BLOCK * WARP_SIZE;
+    const int tid  = threadIdx.y * WARP_SIZE + threadIdx.x;
+    const int row0 = (int) blockIdx.x * router_rpb;
+    __shared__ float buf_iw[router_rpb][TOPK_MOE_ROWS_PER_BLOCK];
+    __shared__ int   s_last;
+
+    const float2 * y2 = (const float2 *) r_y;
+    float sumf[router_rpb];
+#pragma unroll
+    for (int rr = 0; rr < router_rpb; ++rr) {
+        sumf[rr] = 0.0f;
+    }
+#pragma unroll 4
+    for (int col2 = tid; col2 < r_ncols2; col2 += block_size) {
+        const float2 tmpy = y2[col2];
+#pragma unroll
+        for (int rr = 0; rr < router_rpb; ++rr) {
+            const float2 * x2 = (const float2 *) (r_x + (int64_t) (row0 + rr) * r_stride_row);
+            const float2 tmpx = x2[col2];
+            ggml_cuda_mad(sumf[rr], tmpx.x, tmpy.x);
+            ggml_cuda_mad(sumf[rr], tmpx.y, tmpy.y);
+        }
+    }
+#pragma unroll
+    for (int rr = 0; rr < router_rpb; ++rr) {
+        const float ws = warp_reduce_sum<WARP_SIZE>(sumf[rr]);
+        if (threadIdx.x == 0) {
+            buf_iw[rr][threadIdx.y] = ws;
+        }
+    }
+    __syncthreads();
+    if (threadIdx.y < router_rpb) {
+        float v = threadIdx.x < TOPK_MOE_ROWS_PER_BLOCK ? buf_iw[threadIdx.y][threadIdx.x] : 0.0f;
+        v = warp_reduce_sum<TOPK_MOE_ROWS_PER_BLOCK>(v);
+        if (threadIdx.x == 0) {
+            ((float *) logits)[row0 + threadIdx.y] = v;
+            __threadfence();
+        }
+    }
+    __syncthreads();
+    if (tid == 0) {
+        s_last = atomicAdd(r_cnt, 1) == (int) gridDim.x - 1;
+    }
+    __syncthreads();
+    if (!s_last) {
+        return;
+    }
+    __threadfence();
+    if (tid == 0) {
+        *r_cnt = 0;
+    }
+    if (threadIdx.y != 0) {
+        return;
+    }
+
+    constexpr int experts_per_thread = calc_experts_per_thread(n_experts, warp_size);
+
+    float wt[experts_per_thread];
+#pragma unroll
+    for (int i = 0; i < experts_per_thread; i++) {
+        wt[i] = -INFINITY;
+    }
+
+    ggml_cuda_pdl_sync();
+#pragma unroll
+    for (int i = 0; i < n_experts; i += warp_size) {
+        const int expert = i + threadIdx.x;
+        wt[i / warp_size] = (n_experts % warp_size == 0 || expert < n_experts) ?
+            GGML_CUDA_NT_LOAD(logits + expert) : -INFINITY;
+    }
+
+    if (!config.delayed_softmax) {
+        if (config.use_sigmoid) {
+            sigmoid_warp_inplace<experts_per_thread, false>(wt, n_experts, threadIdx.x);
+        } else if (config.use_sqrt_softplus) {
+            sqrt_softplus_warp_inplace<experts_per_thread, false>(wt, n_experts, threadIdx.x);
+        } else {
+            softmax_warp_inplace<experts_per_thread, false>(wt, n_experts, threadIdx.x);
+        }
+    }
+
+#pragma unroll
+    for (int i = 0; i < experts_per_thread; i++) {
+        if (__isnanf(wt[i])) {
+            wt[i] = -FLT_MAX;
+        }
+    }
+
+    if (config.n_groups > 0) {
+        group_mask_warp_inplace<n_experts>(wt, config.n_groups, config.n_group_used, threadIdx.x);
+    }
+
+    float wt_sum = 0.f;
+    float output_weights[experts_per_thread];
+#pragma unroll
+    for (int i = 0; i < experts_per_thread; i++) {
+        output_weights[i] = 0.f;
+    }
+
+    ggml_cuda_pdl_lc();
+
+    constexpr bool sorted_ok = experts_per_thread >= 2 && n_experts % WARP_SIZE == 0 &&
+                               (experts_per_thread & (experts_per_thread - 1)) == 0;
+    const bool use_sorted = sorted_ok && config.sorted && !config.delayed_softmax;
+    if constexpr (sorted_ok) {
+        if (use_sorted) {
+            uint64_t key[experts_per_thread];
+#pragma unroll
+            for (int i = 0; i < experts_per_thread; i++) {
+                key[i] = topk_moe_key(wt[i], threadIdx.x + i * WARP_SIZE);
+            }
+            topk_moe_sort_keys<experts_per_thread>(key);
+
+            for (int k = 0; k < n_expert_used; k++) {
+                static_assert(WARP_SIZE == 32, "five butterfly stages");
+                uint64_t best = key[0];
+                best = topk_moe_key_max_stage<16>(best);
+                best = topk_moe_key_max_stage<8>(best);
+                best = topk_moe_key_max_stage<4>(best);
+                best = topk_moe_key_max_stage<2>(best);
+                best = topk_moe_key_max_stage<1>(best);
+
+                if (key[0] == best) {
+#pragma unroll
+                    for (int i = 0; i < experts_per_thread - 1; i++) {
+                        key[i] = key[i + 1];
+                    }
+                    key[experts_per_thread - 1] = 0;
+                }
+
+                const float max_val    = topk_moe_key_val(best);
+                const int   max_expert = topk_moe_key_expert(best);
+
+                if ((k & (WARP_SIZE - 1)) == threadIdx.x) {
+                    output_weights[k / WARP_SIZE] = max_val;
+                }
+
+                if ((max_expert & (WARP_SIZE - 1)) == threadIdx.x) {
+                    ids[k] = max_expert;
+                    if (config.with_norm) {
+                        wt_sum += max_val;
+                    }
+                }
+            }
+        }
+    }
+
+    for (int k = 0; k < (use_sorted ? 0 : n_expert_used); k++) {
+        float max_val    = wt[0];
+        int   max_expert = threadIdx.x;
+
+#pragma unroll
+        for (int i = 1; i < experts_per_thread; i++) {
+            const int expert = threadIdx.x + i * warp_size;
+            if ((n_experts % warp_size == 0 || expert < n_experts) && wt[i] > max_val) {
+                max_val    = wt[i];
+                max_expert = expert;
+            }
+        }
+
+        static_assert(WARP_SIZE == 32, "five butterfly stages");
+        topk_moe_argmax_stage<16>(max_val, max_expert);
+        topk_moe_argmax_stage<8>(max_val, max_expert);
+        topk_moe_argmax_stage<4>(max_val, max_expert);
+        topk_moe_argmax_stage<2>(max_val, max_expert);
+        topk_moe_argmax_stage<1>(max_val, max_expert);
+
+        if ((max_expert & (warp_size - 1)) == threadIdx.x) {
+            wt[max_expert / warp_size] = -INFINITY;
+        }
+
+        if ((k & (warp_size - 1)) == threadIdx.x) {
+            output_weights[k / warp_size] = max_val;
+        }
+
+        if ((max_expert & (warp_size - 1)) == threadIdx.x) {
+            ids[k] = max_expert;
+            if (config.with_norm) {
+                wt_sum += max_val;
+            }
+        }
+    }
+
+    if (config.with_norm) {
+        if (n_expert_used <= TOPK_MOE_SUM_ROWS_SHORT_NCOLS) {
+            float seq = 0.0f;
+            for (int j = 0; j < n_expert_used; j++) {
+                seq += ggml_cuda_shfl(output_weights[0], j, warp_size);
+            }
+            wt_sum = seq;
+        } else if (n_expert_used <= WARP_SIZE) {
+            wt_sum = warp_reduce_sum(threadIdx.x < n_expert_used ? output_weights[0] : 0.f);
+        } else {
+            wt_sum = warp_reduce_sum(wt_sum);
+        }
+        wt_sum = max(wt_sum, clamp_val) + config.norm_bias;
+    }
+
+    if (config.delayed_softmax) {
+        softmax_warp_inplace<experts_per_thread, true>(output_weights, n_expert_used, threadIdx.x);
+    }
+
+#pragma unroll
+    for (int i = 0; i < experts_per_thread; i++) {
+        const int idx = i * warp_size + threadIdx.x;
+        if (idx < n_expert_used) {
+            float w = output_weights[i];
+            if (config.with_norm) {
+                w = w / wt_sum;
+            }
+            weights[idx] = w * scale_val;
+        }
+    }
+}
+
 template<bool has_bias>
 static void launch_topk_moe_cuda(ggml_backend_cuda_context & ctx,
                                  const float *               logits,
@@ -354,17 +593,6 @@ void ggml_cuda_router_topk_moe_prepare(ggml_backend_cuda_context &     ctx,
 
     topk_moe_trace(true, router, denom, args);
 
-    // Multi-row router blocks (GGML_CUDA_ROUTER_TOPK_RPB=1|4|8, default 8 on RDNA2/RDNA4):
-    // cuts global atomicAdd contention on r_cnt and y loads by 8x (256->32 blocks on 256-expert models).
-    static const int rpb_env = [] { const char * e = getenv("GGML_CUDA_ROUTER_TOPK_RPB"); return e ? atoi(e) : -1; }();
-    const int cc_rt = ggml_cuda_info().devices[ctx.device].cc;
-    int rpb = (rpb_env == 1 || rpb_env == 4 || rpb_env == 8)
-        ? rpb_env
-        : ((GGML_CUDA_CC_IS_RDNA2(cc_rt) || GGML_CUDA_CC_IS_RDNA4(cc_rt)) && n_experts >= 64 ? 8 : 1);
-    if (n_experts % rpb != 0) {
-        rpb = 1;
-    }
-
     // the last slot of the MoE reduction counters: the down + reduction fold uses at most GGML_CUDA_MOE_RED_CNT - 1
     L.cnt = ctx.moe_red_counters() + GGML_CUDA_MOE_RED_CNT - 1;
     // 256 experts x 256 threads is the gfx1201 dispatch-stall shape (a multiple of 256 blocks): one empty block more
@@ -389,6 +617,46 @@ void ggml_cuda_router_topk_moe_prepare(ggml_backend_cuda_context &     ctx,
 }
 
 void ggml_cuda_router_topk_moe_launch(ggml_backend_cuda_context & ctx, const ggml_cuda_router_topk_launch & L) {
+    if (L.n_tokens == 1 && L.x_type == GGML_TYPE_F32 && L.y_type == GGML_TYPE_F32) {
+        // Multi-row router blocks (GGML_CUDA_ROUTER_TOPK_RPB=1|4|8, default 8 on RDNA2/RDNA4):
+        // cuts global atomicAdd contention on r_cnt and y loads by 8x (256->32 blocks on 256-expert models).
+        static const int rpb_env = [] { const char * e = getenv("GGML_CUDA_ROUTER_TOPK_RPB"); return e ? atoi(e) : -1; }();
+        const int cc_rt = ggml_cuda_info().devices[ctx.device].cc;
+        int rpb = (rpb_env == 1 || rpb_env == 4 || rpb_env == 8)
+            ? rpb_env
+            : ((GGML_CUDA_CC_IS_RDNA2(cc_rt) || GGML_CUDA_CC_IS_RDNA4(cc_rt)) && L.n_experts >= 64 ? 8 : 1);
+        if (L.n_experts % rpb != 0) {
+            rpb = 1;
+        }
+        if (rpb == 4 || rpb == 8) {
+            const dim3 grid_rpb((unsigned) (L.n_experts / rpb), 1, 1);
+            const dim3 block_rpb(WARP_SIZE, TOPK_MOE_ROWS_PER_BLOCK, 1);
+            const ggml_cuda_kernel_launch_params lp_rpb = ggml_cuda_kernel_launch_params(grid_rpb, block_rpb, 0, ctx.stream());
+            const auto launch_rpb = [&](auto ne_c, auto rpb_c) {
+                constexpr int NE  = decltype(ne_c)::value;
+                constexpr int RPB = decltype(rpb_c)::value;
+                ggml_cuda_kernel_launch(topk_moe_router_rpb_cuda<NE, RPB>, lp_rpb,
+                    L.logits, L.weights, L.ids,
+                    L.n_expert_used, L.clamp_val, L.scale_val, L.config,
+                    (const float *) L.x, (const float *) L.y, L.ncols2, L.stride_row, L.cnt);
+            };
+            const auto dispatch_rpb = [&](auto ne_c) {
+                if (rpb == 8) {
+                    launch_rpb(ne_c, std::integral_constant<int, 8>{});
+                } else {
+                    launch_rpb(ne_c, std::integral_constant<int, 4>{});
+                }
+            };
+            switch (L.n_experts) {
+                case  64: dispatch_rpb(std::integral_constant<int,  64>{}); return;
+                case 128: dispatch_rpb(std::integral_constant<int, 128>{}); return;
+                case 256: dispatch_rpb(std::integral_constant<int, 256>{}); return;
+                case 512: dispatch_rpb(std::integral_constant<int, 512>{}); return;
+                default: break;
+            }
+        }
+    }
+
     const dim3 grid(L.grid_x, 1, 1);
     const dim3 block(WARP_SIZE, TOPK_MOE_ROWS_PER_BLOCK, 1);
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid, block, 0, ctx.stream());
