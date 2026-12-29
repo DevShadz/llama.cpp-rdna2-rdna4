@@ -18,6 +18,7 @@
 #include "mm-small-k.cuh"
 #include "mmvf.cuh"
 #include "mmvq.cuh"
+#include "mmvq-lane-dense.cuh"
 #include "mm-small-k.cuh"
 #include "mm-small-m.cuh"
 #include "mmvq-wmma.cuh"
@@ -1287,6 +1288,9 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     }
     if (!use_mmq_few && use_mmvq) {
         const bool fold = scale_fold && ggml_cuda_should_fuse_mul_mat_vec_q(dst, false, true);
+        if (!fold && ggml_cuda_try_mul_mat_vec_q_dense_lane(ctx, src0, src1, dst, allow_q8_1_cache)) {
+            return false;
+        }
         MMB_T(ggml_cuda_mul_mat_vec_q(ctx, src0, src1, nullptr, dst, fold ? &fusion : nullptr, allow_q8_1_cache), 4);
         return fold;
     }

@@ -3,6 +3,9 @@
 #include "common-launch.cuh"
 #include "common-reduce.cuh"
 #include "mmvq-moe.cuh"
+#include "mmvq-lane-dense.cuh"
+#include "quantize.cuh"
+#include "ggml-cuda-try-fuse.cuh"
 #include "quantize-types.cuh"
 #include "mmvq-vecdot.cuh"
 #include "mmvq.cuh"
@@ -1388,7 +1391,257 @@ static __global__ void mul_mat_vec_q_moe_down_mwr_lane(
         }
     }
 }
+
+// 1-token 64-column register-resident lane-dot dense GEMV for RDNA2/RDNA4
+// (Q8_0, Q4_K, Q5_K, Q6_K, IQ4_XS). Zero LDS, zero __syncthreads(), 2-slot ping-pong for RPB >= 2.
+template <ggml_type type, int RPB, bool K_EXACT_2048>
+__launch_bounds__(32, 1)
+static __global__ void mul_mat_vec_q_dense_lane(
+        const void * vx_ptr, const void * vy_ptr, float * dst_ptr,
+        const uint32_t ncols_x, const uint32_t nrows_x, const size_t row_bytes) {
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    if constexpr (warp_size != 32 || !ggml_cuda_moe_lane_supported<type>()) {
+        GGML_UNUSED_VARS(vx_ptr, vy_ptr, dst_ptr, ncols_x, nrows_x, row_bytes);
+        NO_DEVICE_CODE;
+        return;
+    }
+
+    const int row0 = RPB * (int) blockIdx.x;
+    if (row0 >= (int) nrows_x) {
+        return; // ggml_cuda_grid_stall_pad padding block
+    }
+
+    const int          lane  = (int) threadIdx.x;
+    const char *       base  = (const char *) vx_ptr;
+    const block_q8_1 * y_ptr = (const block_q8_1 *) vy_ptr;
+
+    ggml_cuda_pdl_sync();
+
+    if constexpr (K_EXACT_2048) {
+        ggml_cuda_moe_lane_y yl;
+        ggml_cuda_moe_lane_load_y<type>(yl, y_ptr, lane);
+        if constexpr (RPB == 1) {
+            ggml_cuda_moe_lane_w<type> k;
+            k.load(base + (size_t) row0 * row_bytes, lane);
+            const float v = warp_reduce_sum<32, true>(k.dot(yl));
+            if (lane == 0) {
+                dst_ptr[row0] = v;
+            }
+        } else {
+            ggml_cuda_moe_lane_w<type> k0, k1;
+            k0.load(base + (size_t) row0 * row_bytes, lane);
+#pragma unroll
+            for (int r = 0; r < RPB; ++r) {
+                const int row     = row0 + r;
+                const int row_nxt = row + 1;
+                ggml_cuda_moe_lane_w<type> & cur = (r & 1) == 0 ? k0 : k1;
+                ggml_cuda_moe_lane_w<type> & nxt = (r & 1) == 0 ? k1 : k0;
+                if (r + 1 < RPB && row_nxt < (int) nrows_x) {
+                    nxt.load(base + (size_t) row_nxt * row_bytes, lane);
+                }
+                if (row < (int) nrows_x) {
+                    const float v = warp_reduce_sum<32, true>(cur.dot(yl));
+                    if (lane == 0) {
+                        dst_ptr[row] = v;
+                    }
+                }
+            }
+        }
+    } else {
+        float acc[RPB] = {};
+        const int ng = (int) (ncols_x / GGML_CUDA_MOE_LANE_COLS);
+#pragma unroll 1
+        for (int g0 = 0; g0 < ng; g0 += 32) {
+            const int g = g0 + lane;
+            if (g < ng) {
+                ggml_cuda_moe_lane_y yl;
+                ggml_cuda_moe_lane_load_y<type>(yl, y_ptr, g);
+                if constexpr (RPB == 1) {
+                    ggml_cuda_moe_lane_w<type> k;
+                    k.load(base + (size_t) row0 * row_bytes, g);
+                    acc[0] += k.dot(yl);
+                } else {
+                    ggml_cuda_moe_lane_w<type> k0, k1;
+                    k0.load(base + (size_t) row0 * row_bytes, g);
+#pragma unroll
+                    for (int r = 0; r < RPB; ++r) {
+                        const int row     = row0 + r;
+                        const int row_nxt = row + 1;
+                        ggml_cuda_moe_lane_w<type> & cur = (r & 1) == 0 ? k0 : k1;
+                        ggml_cuda_moe_lane_w<type> & nxt = (r & 1) == 0 ? k1 : k0;
+                        if (r + 1 < RPB && row_nxt < (int) nrows_x) {
+                            nxt.load(base + (size_t) row_nxt * row_bytes, g);
+                        }
+                        if (row < (int) nrows_x) {
+                            acc[r] += cur.dot(yl);
+                        }
+                    }
+                }
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < RPB; ++r) {
+            const int row = row0 + r;
+            if (row < (int) nrows_x) {
+                const float v = warp_reduce_sum<32, true>(acc[r]);
+                if (lane == 0) {
+                    dst_ptr[row] = v;
+                }
+            }
+        }
+    }
+
+    ggml_cuda_pdl_lc();
+}
 #endif // GGML_USE_HIP
+
+bool ggml_cuda_try_mul_mat_vec_q_dense_lane(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor *         src0,
+        const ggml_tensor *         src1,
+        ggml_tensor *               dst,
+        bool                        allow_q8_1_cache) {
+#if defined(GGML_USE_HIP)
+    static const bool dense_lane_on    = [] { const char * e = getenv("GGML_CUDA_DENSE_LANE_DOT");   return e == nullptr || atoi(e) != 0; }();
+    static const int  dense_lane_rpb   = [] { const char * e = getenv("GGML_CUDA_DENSE_LANE_RPB");   return e ? atoi(e) : 0; }();
+    static const int  dense_lane_arch  = [] { const char * e = getenv("GGML_CUDA_DENSE_LANE_ARCH");  return e ? atoi(e) : 0; }();
+    static const int  dense_lane_types = [] { const char * e = getenv("GGML_CUDA_DENSE_LANE_TYPES"); return e ? atoi(e) : 0; }();
+    static const int  dense_lane_kmode = [] { const char * e = getenv("GGML_CUDA_DENSE_LANE_KMODE"); return e ? atoi(e) : 0; }();
+
+    if (!dense_lane_on) {
+        return false;
+    }
+    const auto & dev = ggml_cuda_info().devices[ctx.device];
+    const int cc = dev.cc;
+    if (dev.warp_size != 32) {
+        return false;
+    }
+    const bool is_r2 = GGML_CUDA_CC_IS_RDNA2(cc);
+    const bool is_r4 = GGML_CUDA_CC_IS_RDNA4(cc);
+    if ((!is_r2 && !is_r4) || (dense_lane_arch == 2 && !is_r2) || (dense_lane_arch == 4 && !is_r4)) {
+        return false;
+    }
+
+    const ggml_type t = src0->type;
+    if (t != GGML_TYPE_Q8_0 && t != GGML_TYPE_Q4_K && t != GGML_TYPE_Q5_K && t != GGML_TYPE_Q6_K && t != GGML_TYPE_IQ4_XS) {
+        return false;
+    }
+    if (dense_lane_types == 1 && t != GGML_TYPE_Q6_K) {
+        return false;
+    }
+    if (dense_lane_types == 2 && t != GGML_TYPE_Q4_K && t != GGML_TYPE_Q5_K && t != GGML_TYPE_Q6_K) {
+        return false;
+    }
+    if (dense_lane_types == 3 && t != GGML_TYPE_Q8_0) {
+        return false;
+    }
+    if (dense_lane_types == 4 && t == GGML_TYPE_Q8_0) {
+        return false;
+    }
+
+    if ((src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_BF16) || dst->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (src1->ne[1] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1 ||
+            src0->ne[2] != 1 || src0->ne[3] != 1 ||
+            dst->ne[1] != 1 || dst->ne[2] != 1 || dst->ne[3] != 1) {
+        return false;
+    }
+    if (src0->ne[0] != src1->ne[0] || dst->ne[0] != src0->ne[1]) {
+        return false;
+    }
+    const size_t ts_src0 = ggml_type_size(src0->type);
+    const size_t ts_src1 = ggml_type_size(src1->type);
+    if (src0->nb[0] != ts_src0 || src1->nb[0] != ts_src1 || dst->nb[0] != sizeof(float)) {
+        return false;
+    }
+    const int64_t ncols_x = src0->ne[0];
+    const int64_t nrows_x = src0->ne[1];
+    if (ncols_x < 2048 || (dense_lane_kmode == 1 && ncols_x != 2048) ||
+            (t == GGML_TYPE_Q8_0 ? (ncols_x % 64 != 0) : (ncols_x % 256 != 0)) ||
+            nrows_x < 128) {
+        return false;
+    }
+
+    cudaStream_t stream = ctx.stream();
+    ggml_cuda_pool_alloc<char> src1_q8_1_uncached(ctx.pool());
+    const int64_t ne10 = src1->ne[0];
+    const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
+    void * src1_q8_1 = const_cast<void *>(ggml_cuda_convert_lookup(ctx, src1, GGML_TYPE_Q8_1));
+    if (src1_q8_1 == nullptr) {
+        const size_t src1_q8_1_size = (size_t) (ne10_padded / QK8_1) * sizeof(block_q8_1);
+        const ggml_tensor * src1_key = src1;
+        while (src1_key->view_src != nullptr && src1->data == src1_key->view_src->data) {
+            src1_key = src1_key->view_src;
+        }
+        const int64_t src1_s11 = src1->nb[1] / ts_src1;
+        const int64_t src1_s12 = src1->nb[2] / ts_src1;
+        const int64_t src1_s13 = src1->nb[3] / ts_src1;
+        if (!allow_q8_1_cache) {
+            src1_q8_1_uncached.alloc(src1_q8_1_size);
+            src1_q8_1 = src1_q8_1_uncached.get();
+            if (!ctx.q8_1_src_range_ok(src1, (const char *) src1->data)) {
+                GGML_ABORT("fatal error");
+            }
+            quantize_row_q8_1_cuda(src1->data, src1->type, src1_q8_1, ne10, src1_s11, src1_s12, src1_s13, ne10_padded, 1, 1, 1, stream);
+        } else {
+            bool src1_q8_1_cached = false;
+            src1_q8_1 = ctx.q8_1_cache_get(src1_key, ctx.curr_stream_no, src1_q8_1_size,
+                                           ne10, 1, 1, 1, src1_s11, src1_s12, src1_s13, src1_q8_1_cached);
+            if (!src1_q8_1_cached) {
+                if (!ctx.q8_1_src_range_ok(src1, (const char *) src1->data)) {
+                    GGML_ABORT("fatal error");
+                }
+                quantize_row_q8_1_cuda(src1->data, src1->type, src1_q8_1, ne10, src1_s11, src1_s12, src1_s13, ne10_padded, 1, 1, 1, stream);
+            }
+        }
+    }
+
+    const int rpb = (dense_lane_rpb == 1 || dense_lane_rpb == 2 || dense_lane_rpb == 4 || dense_lane_rpb == 8)
+        ? dense_lane_rpb : (ncols_x == 2048 ? 4 : 2);
+    dim3 grid((unsigned) ((nrows_x + rpb - 1) / rpb), 1, 1);
+    const dim3 block(32, 1, 1);
+    if (ggml_cuda_grid_stall_pad(grid, block, "mul_mat_vec_q_dense_lane")) {
+        grid.x++;
+    }
+    const ggml_cuda_kernel_launch_params lp(grid, block, 0, stream);
+    const size_t row_bytes = (size_t) src0->nb[1];
+    const bool k2048 = (ncols_x == 2048);
+
+    const auto launch_rk = [&](auto type_tag, auto rpb_tag, auto k_tag) {
+        constexpr ggml_type T     = decltype(type_tag)::value;
+        constexpr int       RPB_C = decltype(rpb_tag)::value;
+        constexpr bool      K2K   = decltype(k_tag)::value;
+        ggml_cuda_kernel_launch(mul_mat_vec_q_dense_lane<T, RPB_C, K2K>, lp,
+            src0->data, src1_q8_1, (float *) dst->data, (uint32_t) ncols_x, (uint32_t) nrows_x, row_bytes);
+    };
+    const auto launch_r = [&](auto type_tag, auto rpb_tag) {
+        if (k2048) { launch_rk(type_tag, rpb_tag, std::true_type{}); }
+        else       { launch_rk(type_tag, rpb_tag, std::false_type{}); }
+    };
+    const auto launch_t = [&](auto type_tag) {
+        switch (rpb) {
+            case 1:  launch_r(type_tag, std::integral_constant<int, 1>{}); break;
+            case 2:  launch_r(type_tag, std::integral_constant<int, 2>{}); break;
+            case 8:  launch_r(type_tag, std::integral_constant<int, 8>{}); break;
+            default: launch_r(type_tag, std::integral_constant<int, 4>{}); break;
+        }
+    };
+
+    switch (t) {
+        case GGML_TYPE_Q8_0:   launch_t(std::integral_constant<ggml_type, GGML_TYPE_Q8_0>{});   break;
+        case GGML_TYPE_Q4_K:   launch_t(std::integral_constant<ggml_type, GGML_TYPE_Q4_K>{});   break;
+        case GGML_TYPE_Q5_K:   launch_t(std::integral_constant<ggml_type, GGML_TYPE_Q5_K>{});   break;
+        case GGML_TYPE_Q6_K:   launch_t(std::integral_constant<ggml_type, GGML_TYPE_Q6_K>{});   break;
+        case GGML_TYPE_IQ4_XS: launch_t(std::integral_constant<ggml_type, GGML_TYPE_IQ4_XS>{}); break;
+        default: return false;
+    }
+    return true;
+#else
+    GGML_UNUSED_VARS(ctx, src0, src1, dst, allow_q8_1_cache);
+    return false;
+#endif // GGML_USE_HIP
+}
 
 // 1-token 16-warp x 2-row (32 rows/block = 1 full Q8_1 group) MoE gate+up+GLU -> Q8_1 kernel:
 // each warp computes 2 rows (matching rpb=2 register pressure — zero VGPR spill on 256-weight
