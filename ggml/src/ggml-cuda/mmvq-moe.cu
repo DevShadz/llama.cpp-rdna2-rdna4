@@ -998,11 +998,17 @@ struct ggml_cuda_moe_lane_w<GGML_TYPE_IQ4_XS> {
         __builtin_memcpy(q, b->qs + 32 * j, sizeof(q));
     }
     // four 4-bit indices -> kvalues_iq4nl via three v_perm_b32 instructions (gfx103x & gfx120x)
-    static __device__ __forceinline__ int map(const uint32_t n) {
-        const uint32_t k  = n & 0x07070707;
+    static __device__ __forceinline__ int map_lo(const uint32_t q) {
+        const uint32_t k  = q & 0x07070707u;
         const uint32_t lo = __builtin_amdgcn_perm(0xF6EADDCFu, 0xBFAD9881u, k);
         const uint32_t hi = __builtin_amdgcn_perm(0x71594535u, 0x26190D01u, k);
-        return __builtin_amdgcn_perm(hi, lo, 0x03020100u | ((n & 0x08080808) >> 1));
+        return __builtin_amdgcn_perm(hi, lo, 0x03020100u | ((q & 0x08080808u) >> 1));
+    }
+    static __device__ __forceinline__ int map_hi(const uint32_t q) {
+        const uint32_t k  = (q >> 4) & 0x07070707u;
+        const uint32_t lo = __builtin_amdgcn_perm(0xF6EADDCFu, 0xBFAD9881u, k);
+        const uint32_t hi = __builtin_amdgcn_perm(0x71594535u, 0x26190D01u, k);
+        return __builtin_amdgcn_perm(hi, lo, 0x03020100u | ((q & 0x80808080u) >> 5));
     }
     __device__ __forceinline__ float dot(const ggml_cuda_moe_lane_y & y) const {
         float r = 0.0f;
@@ -1011,8 +1017,8 @@ struct ggml_cuda_moe_lane_w<GGML_TYPE_IQ4_XS> {
             int s = 0;
 #pragma unroll
             for (int k = 0; k < 4; ++k) {
-                s = ggml_cuda_dp4a(map(q[i][k]        & 0x0F0F0F0F), y.q[i][k],     s);
-                s = ggml_cuda_dp4a(map((q[i][k] >> 4) & 0x0F0F0F0F), y.q[i][4 + k], s);
+                s = ggml_cuda_dp4a(map_lo(q[i][k]), y.q[i][k],     s);
+                s = ggml_cuda_dp4a(map_hi(q[i][k]), y.q[i][4 + k], s);
             }
             const int b  = 2 * j + i;
             const int ls = (((head[1] >> (4 * b)) & 15) | (((head[0] >> (16 + 2 * b)) & 3) << 4)) - 32;
@@ -1022,16 +1028,17 @@ struct ggml_cuda_moe_lane_w<GGML_TYPE_IQ4_XS> {
     }
 };
 
-// 1-token 8-warp x 4-row (32 rows/block = 1 full Q8_1 group) lane-dot MoE gate+up+GLU -> Q8_1 kernel.
-// Activations are loaded once per warp into registers and reused across all 4 rows (loaded 2 at a time).
-template <ggml_type type>
-__launch_bounds__(8 * 32, 1)
+// 1-token NWARPS-warp x (32/NWARPS)-row (32 rows/block = 1 full Q8_1 group) lane-dot MoE gate+up+GLU -> Q8_1 kernel.
+// Activations are loaded once per warp into registers and reused across all rows.
+template <ggml_type type, int NWARPS = 8, bool PINGPONG = false>
+__launch_bounds__(NWARPS * 32, 1)
 static __global__ void mul_mat_vec_q_moe_glu_lds_lane(
         const void * vx_ptr, const void * vy_ptr, const int32_t * ids_ptr, const ggml_cuda_mm_fusion_args_device fusion,
         float * dst_ptr,
         const uint32_t ncols_x, const uint3 nchannels_y, const uint32_t nrows_x,
         const uint32_t stride_row_x, const uint32_t stride_channel_x, const uint32_t stride_channel_y,
         const uint32_t stride_channel_dst, const uint32_t nchannels_dst) {
+    static_assert(NWARPS == 4 || NWARPS == 8, "mul_mat_vec_q_moe_glu_lds_lane requires NWARPS 4 or 8");
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     if constexpr (warp_size != 32 || !ggml_cuda_moe_lane_supported<type>()) {
         GGML_UNUSED_VARS(vx_ptr, vy_ptr, ids_ptr, fusion, dst_ptr, ncols_x, nchannels_y, nrows_x,
@@ -1040,8 +1047,8 @@ static __global__ void mul_mat_vec_q_moe_glu_lds_lane(
         return;
     }
 
-    constexpr int MOE_LANE_GLU_WARPS = 8;
-    constexpr int MOE_LANE_GLU_ROWS  = 4;
+    constexpr int MOE_LANE_GLU_WARPS = NWARPS;
+    constexpr int MOE_LANE_GLU_ROWS  = 32 / NWARPS;
     constexpr int MOE_LANE_GLU_LOAD  = 2;
     constexpr int RPB_B              = MOE_LANE_GLU_WARPS * MOE_LANE_GLU_ROWS; // 32
 
@@ -1078,6 +1085,33 @@ static __global__ void mul_mat_vec_q_moe_glu_lds_lane(
 
     __shared__ float s_glu[RPB_B];
 
+    auto apply_glu = [&](const int row, float result, float gate_value) -> float {
+        const uint32_t bias_idx = channel_x * stride_channel_dst + (uint32_t) row;
+        if (fusion.x_scale_channel_dst && fusion.x_scale) {
+            result *= ((const float *) fusion.x_scale)[channel_dst];
+        }
+        if (fusion.x_bias)    { result     += ((const float *) fusion.x_bias)[bias_idx]; }
+        if (fusion.gate_bias) { gate_value += ((const float *) fusion.gate_bias)[bias_idx]; }
+        switch (fusion.glu_op) {
+            case GGML_GLU_OP_SWIGLU:
+                result *= ggml_cuda_op_silu_single(gate_value);
+                break;
+            case GGML_GLU_OP_GEGLU:
+                result *= ggml_cuda_op_gelu_single(gate_value);
+                break;
+            case GGML_GLU_OP_SWIGLU_OAI:
+                result = ggml_cuda_op_swiglu_oai_single(gate_value, result);
+                break;
+            case GGML_GLU_OP_SWIGLU_CLAMP:
+                result = ggml_cuda_op_swiglu_clamp_single(gate_value, result, fusion.glu_limit);
+                break;
+            default:
+                result = result * gate_value;
+                break;
+        }
+        return result;
+    };
+
     auto run_glu_rows = [&](auto wt_tag) {
         constexpr ggml_type WType = decltype(wt_tag)::value;
         const size_t row_bytes = (WType == GGML_TYPE_Q8_0 && shared_expert && fusion.shared_q8_0)
@@ -1092,49 +1126,49 @@ static __global__ void mul_mat_vec_q_moe_glu_lds_lane(
         ggml_cuda_moe_lane_y yl;
         ggml_cuda_moe_lane_load_y<WType>(yl, y, lane);
 
+        if constexpr (PINGPONG) {
+            ggml_cuda_moe_lane_w<WType> wu, wg;
+            if (row0 < (int) nrows_x) {
+                wu.load(up_base + (size_t) row0 * row_bytes, lane);
+            }
 #pragma unroll 1
-        for (int r0 = 0; r0 < MOE_LANE_GLU_ROWS; r0 += MOE_LANE_GLU_LOAD) {
-            ggml_cuda_moe_lane_w<WType> u[MOE_LANE_GLU_LOAD];
-            ggml_cuda_moe_lane_w<WType> g[MOE_LANE_GLU_LOAD];
-#pragma unroll
-            for (int r = 0; r < MOE_LANE_GLU_LOAD; ++r) {
-                const int row = row0 + r0 + r;
-                if (row < (int) nrows_x) {
-                    u[r].load(up_base   + (size_t) row * row_bytes, lane);
-                    g[r].load(gate_base + (size_t) row * row_bytes, lane);
+            for (int r = 0; r < MOE_LANE_GLU_ROWS; ++r) {
+                const int row = row0 + r;
+                if (row >= (int) nrows_x) {
+                    break;
+                }
+                wg.load(gate_base + (size_t) row * row_bytes, lane);
+                float result = warp_reduce_sum<warp_size, true>(wu.dot(yl));
+                if (r + 1 < MOE_LANE_GLU_ROWS && row + 1 < (int) nrows_x) {
+                    wu.load(up_base + (size_t) (row + 1) * row_bytes, lane);
+                }
+                float gate_value = warp_reduce_sum<warp_size, true>(wg.dot(yl));
+                if (lane == 0) {
+                    s_glu[MOE_LANE_GLU_ROWS * wid + r] = apply_glu(row, result, gate_value);
                 }
             }
+        } else {
+#pragma unroll 1
+            for (int r0 = 0; r0 < MOE_LANE_GLU_ROWS; r0 += MOE_LANE_GLU_LOAD) {
+                ggml_cuda_moe_lane_w<WType> u[MOE_LANE_GLU_LOAD];
+                ggml_cuda_moe_lane_w<WType> g[MOE_LANE_GLU_LOAD];
 #pragma unroll
-            for (int r = 0; r < MOE_LANE_GLU_LOAD; ++r) {
-                const int row = row0 + r0 + r;
-                if (row < (int) nrows_x) {
-                    float result     = warp_reduce_sum<warp_size, true>(u[r].dot(yl));
-                    float gate_value = warp_reduce_sum<warp_size, true>(g[r].dot(yl));
-                    if (lane == 0) {
-                        const uint32_t bias_idx = channel_x * stride_channel_dst + (uint32_t) row;
-                        if (fusion.x_scale_channel_dst && fusion.x_scale) {
-                            result *= ((const float *) fusion.x_scale)[channel_dst];
+                for (int r = 0; r < MOE_LANE_GLU_LOAD; ++r) {
+                    const int row = row0 + r0 + r;
+                    if (row < (int) nrows_x) {
+                        u[r].load(up_base   + (size_t) row * row_bytes, lane);
+                        g[r].load(gate_base + (size_t) row * row_bytes, lane);
+                    }
+                }
+#pragma unroll
+                for (int r = 0; r < MOE_LANE_GLU_LOAD; ++r) {
+                    const int row = row0 + r0 + r;
+                    if (row < (int) nrows_x) {
+                        float result     = warp_reduce_sum<warp_size, true>(u[r].dot(yl));
+                        float gate_value = warp_reduce_sum<warp_size, true>(g[r].dot(yl));
+                        if (lane == 0) {
+                            s_glu[MOE_LANE_GLU_ROWS * wid + r0 + r] = apply_glu(row, result, gate_value);
                         }
-                        if (fusion.x_bias)    { result     += ((const float *) fusion.x_bias)[bias_idx]; }
-                        if (fusion.gate_bias) { gate_value += ((const float *) fusion.gate_bias)[bias_idx]; }
-                        switch (fusion.glu_op) {
-                            case GGML_GLU_OP_SWIGLU:
-                                result *= ggml_cuda_op_silu_single(gate_value);
-                                break;
-                            case GGML_GLU_OP_GEGLU:
-                                result *= ggml_cuda_op_gelu_single(gate_value);
-                                break;
-                            case GGML_GLU_OP_SWIGLU_OAI:
-                                result = ggml_cuda_op_swiglu_oai_single(gate_value, result);
-                                break;
-                            case GGML_GLU_OP_SWIGLU_CLAMP:
-                                result = ggml_cuda_op_swiglu_clamp_single(gate_value, result, fusion.glu_limit);
-                                break;
-                            default:
-                                result = result * gate_value;
-                                break;
-                        }
-                        s_glu[MOE_LANE_GLU_ROWS * wid + r0 + r] = result;
                     }
                 }
             }
@@ -1201,6 +1235,7 @@ static __global__ void mul_mat_vec_q_moe_down_mwr_lane(
 
     constexpr int NR     = warp_size / LR;
     constexpr int ROWS_B = NR * RPL;
+    static_assert(ROWS_B <= 32, "mul_mat_vec_q_moe_down_mwr_lane requires ROWS_B <= 32");
 
     const int block_row0 = ROWS_B * (int) blockIdx.x;
     if (block_row0 >= (int) nrows_x) {
@@ -1232,20 +1267,34 @@ static __global__ void mul_mat_vec_q_moe_down_mwr_lane(
             const char * base = (const char *) fusion.shared_up;
             ggml_cuda_moe_lane_y y;
             ggml_cuda_moe_lane_load_y<WType>(y, y_ptr, g);
-            ggml_cuda_moe_lane_w<WType> k[RPL];
-#pragma unroll
-            for (int rs = 0; rs < RPL; ++rs) {
-                const int row = block_row0 + rs * NR + r;
+            if constexpr (RPL == 1) {
+                ggml_cuda_moe_lane_w<WType> k;
+                const int row = block_row0 + r;
                 if (row < (int) nrows_x) {
-                    k[rs].load(base + (size_t) row * row_bytes, g);
+                    k.load(base + (size_t) row * row_bytes, g);
                 }
-            }
-#pragma unroll
-            for (int rs = 0; rs < RPL; ++rs) {
-                const int row = block_row0 + rs * NR + r;
-                const float v = warp_reduce_sum<LR, true>(row < (int) nrows_x ? k[rs].dot(y) : 0.0f);
+                const float v = warp_reduce_sum<LR, true>(row < (int) nrows_x ? k.dot(y) : 0.0f);
                 if (g == 0 && row < (int) nrows_x) {
                     ((float *) fusion.shared_dst)[row] = v;
+                }
+            } else {
+                ggml_cuda_moe_lane_w<WType> k0, k1;
+                if (block_row0 + r < (int) nrows_x) {
+                    k0.load(base + (size_t) (block_row0 + r) * row_bytes, g);
+                }
+#pragma unroll
+                for (int rs = 0; rs < RPL; ++rs) {
+                    const int row     = block_row0 + rs * NR + r;
+                    const int row_nxt = row + NR;
+                    ggml_cuda_moe_lane_w<WType> & cur = (rs & 1) == 0 ? k0 : k1;
+                    ggml_cuda_moe_lane_w<WType> & nxt = (rs & 1) == 0 ? k1 : k0;
+                    if (rs + 1 < RPL && row_nxt < (int) nrows_x) {
+                        nxt.load(base + (size_t) row_nxt * row_bytes, g);
+                    }
+                    const float v = warp_reduce_sum<LR, true>(row < (int) nrows_x ? cur.dot(y) : 0.0f);
+                    if (g == 0 && row < (int) nrows_x) {
+                        ((float *) fusion.shared_dst)[row] = v;
+                    }
                 }
             }
         };
@@ -1274,20 +1323,34 @@ static __global__ void mul_mat_vec_q_moe_down_mwr_lane(
 
             ggml_cuda_moe_lane_y y;
             ggml_cuda_moe_lane_load_y<type>(y, y_ptr, g);
-            ggml_cuda_moe_lane_w<type> k[RPL];
-#pragma unroll
-            for (int rs = 0; rs < RPL; ++rs) {
-                const int row = block_row0 + rs * NR + r;
+            if constexpr (RPL == 1) {
+                ggml_cuda_moe_lane_w<type> k;
+                const int row = block_row0 + r;
                 if (row < (int) nrows_x) {
-                    k[rs].load(base + (size_t) row * row_bytes, g);
+                    k.load(base + (size_t) row * row_bytes, g);
                 }
-            }
-#pragma unroll
-            for (int rs = 0; rs < RPL; ++rs) {
-                const int row = block_row0 + rs * NR + r;
-                const float v = warp_reduce_sum<LR, true>(row < (int) nrows_x ? k[rs].dot(y) : 0.0f);
+                const float v = warp_reduce_sum<LR, true>(row < (int) nrows_x ? k.dot(y) : 0.0f);
                 if (g == 0 && row < (int) nrows_x) {
-                    s_down[e][rs * NR + r] = v;
+                    s_down[e][r] = v;
+                }
+            } else {
+                ggml_cuda_moe_lane_w<type> k0, k1;
+                if (block_row0 + r < (int) nrows_x) {
+                    k0.load(base + (size_t) (block_row0 + r) * row_bytes, g);
+                }
+#pragma unroll
+                for (int rs = 0; rs < RPL; ++rs) {
+                    const int row     = block_row0 + rs * NR + r;
+                    const int row_nxt = row + NR;
+                    ggml_cuda_moe_lane_w<type> & cur = (rs & 1) == 0 ? k0 : k1;
+                    ggml_cuda_moe_lane_w<type> & nxt = (rs & 1) == 0 ? k1 : k0;
+                    if (rs + 1 < RPL && row_nxt < (int) nrows_x) {
+                        nxt.load(base + (size_t) row_nxt * row_bytes, g);
+                    }
+                    const float v = warp_reduce_sum<LR, true>(row < (int) nrows_x ? cur.dot(y) : 0.0f);
+                    if (g == 0 && row < (int) nrows_x) {
+                        s_down[e][rs * NR + r] = v;
+                    }
                 }
             }
         }
@@ -1666,11 +1729,14 @@ void mul_mat_vec_q_moe_launch(
 
 #if defined(GGML_USE_HIP)
     // R199: 64-column register-resident lane-dot MoE decode (GGML_CUDA_MOE_LANE_DOT=0 disables both;
-    // GGML_CUDA_MOE_LANE_GLU=0 / GGML_CUDA_MOE_LANE_DOWN=0 toggle individually; GGML_CUDA_MOE_LANE_DOWN_RPL=1|2).
+    // GGML_CUDA_MOE_LANE_GLU=0 / GGML_CUDA_MOE_LANE_DOWN=0 toggle individually;
+    // GGML_CUDA_MOE_LANE_GLU_CFG=0..3 selects <NWARPS,PINGPONG>: 0=<8,false>, 1=<8,true>, 2=<4,false>, 3=<4,true>;
+    // GGML_CUDA_MOE_LANE_DOWN_RPL=1|2|4|8).
     if constexpr (ggml_cuda_moe_lane_supported<type>()) {
         static const bool moe_lane_dot_on  = [] { const char * e = getenv("GGML_CUDA_MOE_LANE_DOT");  return e == nullptr || atoi(e) != 0; }();
         static const bool moe_lane_glu_on  = [] { const char * e = getenv("GGML_CUDA_MOE_LANE_GLU");  return e == nullptr || atoi(e) != 0; }();
         static const bool moe_lane_down_on = [] { const char * e = getenv("GGML_CUDA_MOE_LANE_DOWN"); return e == nullptr || atoi(e) != 0; }();
+        static const int  moe_lane_glu_cfg = [] { const char * e = getenv("GGML_CUDA_MOE_LANE_GLU_CFG"); return e ? atoi(e) : 3; }();
         static const int  moe_lane_rpl_env = [] { const char * e = getenv("GGML_CUDA_MOE_LANE_DOWN_RPL"); return e ? atoi(e) : 0; }();
 
         if (moe_lane_dot_on && moe_lane_glu_on && warp_size == 32 && ncols_dst == 1 &&
@@ -1681,15 +1747,27 @@ void mul_mat_vec_q_moe_launch(
                 (fusion.glu_q8 != nullptr || fusion.shared_glu_q8 != nullptr) &&
                 nrows_x % QK8_1 == 0 && cold_base == nullptr && cold_gate_base == nullptr &&
                 (GGML_CUDA_CC_IS_RDNA2(cc_moe) || GGML_CUDA_CC_IS_RDNA4(cc_moe))) {
+            const int glu_cfg   = (moe_lane_glu_cfg >= 0 && moe_lane_glu_cfg <= 3) ? moe_lane_glu_cfg : 3;
+            const int glu_warps = (glu_cfg == 2 || glu_cfg == 3) ? 4 : 8;
             dim3 g_nums(nrows_x / QK8_1, nchannels_dst + (fusion.shared_up != nullptr ? 1 : 0));
-            const dim3 g_dims(32, 8);
+            const dim3 g_dims(32, glu_warps);
             if (ggml_cuda_grid_stall_pad(g_nums, g_dims, "mul_mat_vec_q_moe_glu_lds_lane")) {
                 g_nums.x++;
             }
             const ggml_cuda_kernel_launch_params g_params(g_nums, g_dims, 0, stream);
-            ggml_cuda_kernel_launch(mul_mat_vec_q_moe_glu_lds_lane<type>, g_params,
-                vx, vy, ids, fusion_k, (float *) dst, ncols_x, nchannels_y, nrows_x,
-                stride_row_x, stride_channel_x, stride_channel_y, stride_channel_dst, (uint32_t) nchannels_dst);
+            const auto launch_glu = [&](auto nw_c, auto pp_c) {
+                constexpr int  NW = decltype(nw_c)::value;
+                constexpr bool PP = decltype(pp_c)::value;
+                ggml_cuda_kernel_launch(mul_mat_vec_q_moe_glu_lds_lane<type, NW, PP>, g_params,
+                    vx, vy, ids, fusion_k, (float *) dst, ncols_x, nchannels_y, nrows_x,
+                    stride_row_x, stride_channel_x, stride_channel_y, stride_channel_dst, (uint32_t) nchannels_dst);
+            };
+            switch (glu_cfg) {
+                case 1:  launch_glu(std::integral_constant<int, 8>{}, std::true_type{});  break;
+                case 2:  launch_glu(std::integral_constant<int, 4>{}, std::false_type{}); break;
+                case 3:  launch_glu(std::integral_constant<int, 4>{}, std::true_type{});  break;
+                default: launch_glu(std::integral_constant<int, 8>{}, std::false_type{}); break;
+            }
             return;
         }
 
@@ -1700,9 +1778,15 @@ void mul_mat_vec_q_moe_launch(
                 fusion.x_bias == nullptr && fusion.x_scale == nullptr &&
                 !fusion.x_scale_channel_dst && nchannels_dst >= 2 && nchannels_dst <= 15 &&
                 cold_base == nullptr && (GGML_CUDA_CC_IS_RDNA2(cc_moe) || GGML_CUDA_CC_IS_RDNA4(cc_moe))) {
-            const int lr  = (int) ncols_x / GGML_CUDA_MOE_LANE_COLS;
-            const int rpl = (moe_lane_rpl_env == 1 || moe_lane_rpl_env == 2) ? moe_lane_rpl_env : (lr == 8 ? 2 : 1);
-            const int rows_b = (32 / lr) * rpl;
+            const int lr      = (int) ncols_x / GGML_CUDA_MOE_LANE_COLS;
+            const int nr      = 32 / lr;
+            const int max_rpl = 32 / nr;
+            int rpl = (moe_lane_rpl_env == 1 || moe_lane_rpl_env == 2 || moe_lane_rpl_env == 4 || moe_lane_rpl_env == 8)
+                ? moe_lane_rpl_env : (lr == 8 ? 2 : 1);
+            if (rpl > max_rpl) {
+                rpl = max_rpl;
+            }
+            const int rows_b = nr * rpl;
             dim3 m_nums((nrows_x + rows_b - 1) / rows_b, 1);
             const dim3 m_dims(32, nchannels_dst + (fusion.shared_up != nullptr ? 1 : 0));
             if (ggml_cuda_grid_stall_pad(m_nums, m_dims, "mul_mat_vec_q_moe_down_mwr_lane")) {
@@ -1717,14 +1801,24 @@ void mul_mat_vec_q_moe_launch(
                     stride_row_x, stride_channel_x, stride_channel_y, (uint32_t) nchannels_dst);
             };
             if (lr == 8) {
-                if (rpl == 2) { launch_down(std::integral_constant<int,  8>{}, std::integral_constant<int, 2>{}); }
-                else          { launch_down(std::integral_constant<int,  8>{}, std::integral_constant<int, 1>{}); }
+                switch (rpl) {
+                    case 1:  launch_down(std::integral_constant<int,  8>{}, std::integral_constant<int, 1>{}); break;
+                    case 2:  launch_down(std::integral_constant<int,  8>{}, std::integral_constant<int, 2>{}); break;
+                    case 4:  launch_down(std::integral_constant<int,  8>{}, std::integral_constant<int, 4>{}); break;
+                    default: launch_down(std::integral_constant<int,  8>{}, std::integral_constant<int, 8>{}); break;
+                }
             } else if (lr == 16) {
-                if (rpl == 2) { launch_down(std::integral_constant<int, 16>{}, std::integral_constant<int, 2>{}); }
-                else          { launch_down(std::integral_constant<int, 16>{}, std::integral_constant<int, 1>{}); }
+                switch (rpl) {
+                    case 1:  launch_down(std::integral_constant<int, 16>{}, std::integral_constant<int, 1>{}); break;
+                    case 2:  launch_down(std::integral_constant<int, 16>{}, std::integral_constant<int, 2>{}); break;
+                    default: launch_down(std::integral_constant<int, 16>{}, std::integral_constant<int, 4>{}); break;
+                }
             } else {
-                if (rpl == 2) { launch_down(std::integral_constant<int, 32>{}, std::integral_constant<int, 2>{}); }
-                else          { launch_down(std::integral_constant<int, 32>{}, std::integral_constant<int, 1>{}); }
+                switch (rpl) {
+                    case 1:  launch_down(std::integral_constant<int, 32>{}, std::integral_constant<int, 1>{}); break;
+                    case 2:  launch_down(std::integral_constant<int, 32>{}, std::integral_constant<int, 2>{}); break;
+                    default: launch_down(std::integral_constant<int, 32>{}, std::integral_constant<int, 4>{}); break;
+                }
             }
             return;
         }
