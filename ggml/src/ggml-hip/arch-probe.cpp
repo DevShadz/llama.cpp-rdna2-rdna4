@@ -37,7 +37,11 @@ static void ggml_hip_arch_name(const char * gcn_arch_name, char * out, size_t ou
     out[n] = '\0';
 }
 
+#ifdef _WIN32
+extern "C" __declspec(dllexport) int ggml_hip_visible_arches(char * out, int out_len) {
+#else
 extern "C" int ggml_hip_visible_arches(char * out, int out_len) {
+#endif
     if (out == nullptr || out_len <= 0) {
         return 0;
     }
