@@ -15478,7 +15478,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
         // decode row concat takes the same three in any order.
         static const bool cat_reorder = [] { const char * e = getenv("GGML_CUDA_MMVQ_CONCAT_REORDER"); return e == nullptr || atoi(e) != 0; }();
         const int cc_reorder = ggml_cuda_info().devices[cuda_ctx->device].cc;
-        if (cat_reorder && (GGML_CUDA_CC_IS_RDNA4(cc_reorder) || GGML_CUDA_CC_IS_RDNA3_0(cc_reorder))) {
+        if (cat_reorder && (GGML_CUDA_CC_IS_RDNA4(cc_reorder) || GGML_CUDA_CC_IS_RDNA3_0(cc_reorder) || GGML_CUDA_CC_IS_RDNA2(cc_reorder))) {
             ggml_tensor ** n = cgraph->nodes;
             const auto is_weight_mm = [](const ggml_tensor * t) {
                 return t->op == GGML_OP_MUL_MAT && t->src[2] == nullptr && ggml_is_quantized(t->src[0]->type) &&

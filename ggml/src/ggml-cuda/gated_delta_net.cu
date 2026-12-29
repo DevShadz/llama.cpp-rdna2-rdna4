@@ -1115,7 +1115,7 @@ static void launch_gated_delta_net(
     }
     // 1-token F32 S_v=128 GDN decode + output gated RMSNorm->Q8_1 with coalesced float4 state
     // loads/stores and 2-column pipelining (GGML_CUDA_GDN_LDS_NG: 0=off, 1=1-CTA/head zero-atomic,
-    // 2=2-CTAs/head 4-warp; default auto: 1 CTA when H <= 32, 2 CTAs when H > 32 for CU balance).
+    // 2=2-CTAs/head 4-warp; default auto: 1 CTA when H < 32, 2 CTAs when H >= 32 for CU balance).
     if constexpr (!KDA && !keep_rs_t && !replay && std::is_same_v<T, float>) {
         static const int gdn_lds_ng_mode = [] { const char * e = getenv("GGML_CUDA_GDN_LDS_NG"); return e ? atoi(e) : -1; }();
         if (gdn_lds_ng_mode != 0 && ng != nullptr && S_v == 128 && n_tokens == 1 && n_seqs == 1 && warp_size == 32) {
@@ -1126,7 +1126,7 @@ static void launch_gated_delta_net(
             if (aligned && (GGML_CUDA_CC_IS_RDNA2(cc) || GGML_CUDA_CC_IS_RDNA4(cc))) {
                 const int cta_parts = (gdn_lds_ng_mode == 1 || gdn_lds_ng_mode == 2)
                     ? gdn_lds_ng_mode
-                    : (H > 32 ? 2 : 1);
+                    : (H >= 32 ? 2 : 1);
                 const uint3 neqk1_magic = init_fastdiv_values(neqk1);
                 if (cta_parts == 2) {
                     const dim3 lds_grid(H, 1, 2);

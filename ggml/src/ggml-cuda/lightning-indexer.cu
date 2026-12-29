@@ -1162,9 +1162,10 @@ __global__ __launch_bounds__(W*32) void qsa_indexer_gfx12_pack(
 #endif
 }
 
-template <typename K>
+template <typename K, bool DERIVED = false>
 __global__ __launch_bounds__(256) void qsa_indexer_fdot2_rdna2(
         const char * q, const char * k, const char * w, const char * mask,
+        const int * cell_pos, const int * tok_lo, const int * tok_hi,
         char * dst, indexer_layout s) {
 #if defined(RDNA2) && defined(V_DOT2_F32_F16_AVAILABLE)
     const int tid    = threadIdx.y * 32 + threadIdx.x;
@@ -1258,7 +1259,9 @@ __global__ __launch_bounds__(256) void qsa_indexer_fdot2_rdna2(
     if (token < s.nq) {
         const float * wr = (const float *) (w + size_t(stream) * s.w3 + size_t(token) * s.w1);
         const float w0 = wr[0], w1 = wr[1], w2 = wr[2], w3 = wr[3];
-        const half  * mr = (const half *) (mask + size_t(stream % s.nm) * s.m3 + size_t(token) * s.m1);
+        const half  * mr = DERIVED ? nullptr : (const half *) (mask + size_t(stream % s.nm) * s.m3 + size_t(token) * s.m1);
+        const int     lo = DERIVED ? tok_lo[token] : 0;
+        const int     hi = DERIVED ? tok_hi[token] : 0;
         float       * out = (float *) (dst + size_t(stream) * s.d3 + size_t(token) * s.d1);
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
@@ -1268,12 +1271,19 @@ __global__ __launch_bounds__(256) void qsa_indexer_fdot2_rdna2(
                                   + fmaxf(qk[1][j], 0.0f) * w1
                                   + fmaxf(qk[2][j], 0.0f) * w2
                                   + fmaxf(qk[3][j], 0.0f) * w3;
-                out[key] = value + float(mr[key]);
+                float mv;
+                if constexpr (DERIVED) {
+                    const int pos = cell_pos[key];
+                    mv = (pos >= lo && pos <= hi) ? 0.0f : -INFINITY;
+                } else {
+                    mv = float(mr[key]);
+                }
+                out[key] = value + mv;
             }
         }
     }
 #else
-    GGML_UNUSED_VARS(q, k, w, mask, dst, s);
+    GGML_UNUSED_VARS(q, k, w, mask, cell_pos, tok_lo, tok_hi, dst, s);
     NO_DEVICE_CODE;
 #endif
 }
@@ -1336,10 +1346,11 @@ static bool supports_indexer4(int device, const ggml_tensor * dst) {
     const auto * q=dst->src[0], * k=dst->src[1], * w=dst->src[2], * m=dst->src[3];
     if (!q || !k || !w || !indexer4_arch_enabled(ggml_cuda_info().devices[device].cc)) { return false; }
     if (!m) {
-        // the mask as cell positions and visible ranges: the RDNA4 kernel, one stream
+        // the mask as cell positions and visible ranges: the RDNA4 and RDNA2 kernels, one stream
         const auto * cp=dst->src[GGML_IDX_TOPK_SRC_KQ_DERIVED_CELL_POS];
         const auto * lo=dst->src[GGML_IDX_TOPK_SRC_KQ_DERIVED_TOK_LO], * hi=dst->src[GGML_IDX_TOPK_SRC_KQ_DERIVED_TOK_HI];
-        if (!cp || !lo || !hi || !GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[device].cc) || q->ne[3] != 1 ||
+        const int dev_cc = ggml_cuda_info().devices[device].cc;
+        if (!cp || !lo || !hi || !(GGML_CUDA_CC_IS_RDNA4(dev_cc) || GGML_CUDA_CC_IS_RDNA2(dev_cc)) || q->ne[3] != 1 ||
                 cp->type != GGML_TYPE_I32 || lo->type != GGML_TYPE_I32 || hi->type != GGML_TYPE_I32 ||
                 !ggml_is_contiguous(cp) || !ggml_is_contiguous(lo) || !ggml_is_contiguous(hi) ||
                 ggml_nelements(cp) != k->ne[2] || ggml_nelements(lo) != q->ne[2] || ggml_nelements(hi) != q->ne[2]) { return false; }
@@ -1372,13 +1383,24 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
     indexer_layout s{q->nb[1],q->nb[2],q->nb[3],k->nb[2],k->nb[3],w->nb[1],w->nb[3],
         m?m->nb[1]:0,m?m->nb[3]:0,dst->nb[1],dst->nb[3],int(q->ne[2]),int(k->ne[2]),m?int(m->ne[3]):1};
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
-    if (GGML_CUDA_CC_IS_RDNA2(cc) && m != nullptr) {
+    if (GGML_CUDA_CC_IS_RDNA2(cc)) {
         const dim3 grid((s.nk+63)/64,(s.nq+15)/16,q->ne[3]), block(32,8);
         ggml_cuda_kernel_launch_params launch(grid,block,0,ctx.stream());
-        if (k->type==GGML_TYPE_F32) {
-            ggml_cuda_kernel_launch(qsa_indexer_fdot2_rdna2<float>,launch,(const char*)q->data,(const char*)k->data,(const char*)w->data,(const char*)m->data,(char*)dst->data,s);
+        if (m != nullptr) {
+            if (k->type==GGML_TYPE_F32) {
+                ggml_cuda_kernel_launch(qsa_indexer_fdot2_rdna2<float, false>,launch,(const char*)q->data,(const char*)k->data,(const char*)w->data,(const char*)m->data,(const int*)nullptr,(const int*)nullptr,(const int*)nullptr,(char*)dst->data,s);
+            } else {
+                ggml_cuda_kernel_launch(qsa_indexer_fdot2_rdna2<half, false>,launch,(const char*)q->data,(const char*)k->data,(const char*)w->data,(const char*)m->data,(const int*)nullptr,(const int*)nullptr,(const int*)nullptr,(char*)dst->data,s);
+            }
         } else {
-            ggml_cuda_kernel_launch(qsa_indexer_fdot2_rdna2<half>,launch,(const char*)q->data,(const char*)k->data,(const char*)w->data,(const char*)m->data,(char*)dst->data,s);
+            const int * cp = (const int *) dst->src[GGML_IDX_TOPK_SRC_KQ_DERIVED_CELL_POS]->data;
+            const int * lo = (const int *) dst->src[GGML_IDX_TOPK_SRC_KQ_DERIVED_TOK_LO]->data;
+            const int * hi = (const int *) dst->src[GGML_IDX_TOPK_SRC_KQ_DERIVED_TOK_HI]->data;
+            if (k->type==GGML_TYPE_F32) {
+                ggml_cuda_kernel_launch(qsa_indexer_fdot2_rdna2<float, true>,launch,(const char*)q->data,(const char*)k->data,(const char*)w->data,(const char*)nullptr,cp,lo,hi,(char*)dst->data,s);
+            } else {
+                ggml_cuda_kernel_launch(qsa_indexer_fdot2_rdna2<half, true>,launch,(const char*)q->data,(const char*)k->data,(const char*)w->data,(const char*)nullptr,cp,lo,hi,(char*)dst->data,s);
+            }
         }
         CUDA_CHECK(cudaGetLastError());
         return;

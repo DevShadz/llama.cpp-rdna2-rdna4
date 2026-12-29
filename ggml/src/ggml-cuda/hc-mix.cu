@@ -2569,7 +2569,8 @@ static void ggml_cuda_op_hc_mix_q8_bf16(ggml_backend_cuda_context & ctx, ggml_te
     const int  cc_dev  = ggml_cuda_info().devices[ctx.device].cc;
     const int  exact_nw = GGML_CUDA_CC_IS_RDNA4(cc_dev) ? (hc_dim >= 4096 ? 1 : 8) :
                           GGML_CUDA_CC_IS_RDNA3_5(cc_dev) ? 2 :
-                          GGML_CUDA_CC_IS_RDNA3_0(cc_dev) ? 8 : 0;
+                          GGML_CUDA_CC_IS_RDNA3_0(cc_dev) ? 8 :
+                          GGML_CUDA_CC_IS_RDNA2(cc_dev) ? (hc_dim >= 4096 ? 2 : 8) : 0;
     GGML_ASSERT(exact_nw > 0);
 
     static const bool up_census = [] { const char * e = getenv("GGML_CUDA_HC_UP_CENSUS"); return e && std::atoi(e); }();
@@ -2848,12 +2849,12 @@ static void ggml_cuda_op_hc_mix_q8(ggml_backend_cuda_context & ctx, ggml_tensor 
     // gives RDNA4 1 for long K (or 4 on <= 16-WGP parts where 4 warps/block improves MLP without prefetch blocks)
     // and the 8-warp short-K override below 4096, RDNA3_5 2, RDNA3_0 8.
     static const int exact_nw_rdna4_env = [] { const char * e = getenv("GGML_CUDA_HC_RDNA4_NW"); return e ? std::atoi(e) : 0; }();
-    static const int exact_nw_rdna2_env = [] { const char * e = getenv("GGML_CUDA_HC_RDNA2_NW"); return e ? std::atoi(e) : 0; }();
+    static const int exact_nw_rdna2_env = [] { const char * e = getenv("GGML_CUDA_HC_RDNA2_NW"); return e ? std::atoi(e) : -1; }();
     const int  rdna4_long_k_nw = dev_info.nsm <= 16 ? 4 : 1;
     const int  exact_nw = GGML_CUDA_CC_IS_RDNA4(cc_dev) ? (exact_nw_rdna4_env > 0 ? exact_nw_rdna4_env : (hc_dim >= 4096 ? rdna4_long_k_nw : 8)) :
                           GGML_CUDA_CC_IS_RDNA3_5(cc_dev) ? 2 :
                           GGML_CUDA_CC_IS_RDNA3_0(cc_dev) ? 8 :
-                          (GGML_CUDA_CC_IS_RDNA2(cc_dev) && exact_nw_rdna2_env > 0) ? exact_nw_rdna2_env : 0;
+                          GGML_CUDA_CC_IS_RDNA2(cc_dev) ? (exact_nw_rdna2_env >= 0 ? exact_nw_rdna2_env : (hc_dim >= 4096 ? 2 : 8)) : 0;
     const bool exact_q6k = w_up->type == GGML_TYPE_Q6_K && exact_nw > 0 && n_tokens >= 1 && n_tokens <= 8 &&
                            (w_inject == nullptr || w_inject->type == GGML_TYPE_Q8_0);
 

@@ -91,7 +91,8 @@ static bool gdn_store_norm_one(const ggml_cgraph * cgraph, int j, const ggml_ten
 
 bool ggml_cuda_gdn_store_match_at_concat(const ggml_cgraph * cgraph, int i, ggml_cuda_gdn_store_match & m, bool with_data) {
     if (!gdn_store_enabled() || i < 0 || i + 8 >= cgraph->n_nodes) return false;
-    if (!GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ggml_cuda_get_device()].cc)) return false;
+    const auto & dev = ggml_cuda_info().devices[ggml_cuda_get_device()];
+    if (!(GGML_CUDA_CC_IS_RDNA4(dev.cc) || GGML_CUDA_CC_IS_RDNA2(dev.cc)) || dev.warp_size != 32) return false;
     const ggml_tensor * cc = cgraph->nodes[i];
     if (cc->op != GGML_OP_CONCAT || cc->type != GGML_TYPE_F32 || ggml_get_op_params_i32(cc, 0) != 0) return false;
 

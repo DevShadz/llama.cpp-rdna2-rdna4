@@ -3635,7 +3635,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
             if (env >= 0) {
                 return env;
             }
-            return qsa_arch_gfx() == 0x1151 ? 32768 : ((int64_t) 1 << 62);  // gfx1151 crossover ~32K; else dense always
+            const int gfx = qsa_arch_gfx();
+            return (gfx == 0x1151 || gfx == 0x1200 || (gfx >= 0x1030 && gfx < 0x1100)) ? 32768 : ((int64_t) 1 << 62);
         }();
         // the prefill counterpart: dense below `qsa_dense_prefill_until`, sparse above.  DEFAULT 0 =
         // **QSA prefill always**, the documented ARCH POLICY (2026-09-07 crossover tables;
