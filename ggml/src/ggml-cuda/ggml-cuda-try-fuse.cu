@@ -38,6 +38,7 @@
 #include "ggml-cuda/fattn-qsa.cuh"
 #include "ggml-cuda/indexer-topk.cuh"
 #include "ggml-cuda/indexer-score.cuh"
+#include "ggml-cuda/mmvq-lane-dense.cuh"
 #include "ggml-cuda/fwht.cuh"
 #include "ggml-cuda/gdn-conv.cuh"
 #include "ggml-cuda/gdn-norm-gate.cuh"
@@ -5698,6 +5699,10 @@ static int ggml_cuda_gate_up_pair_try_fuse(ggml_backend_cuda_context * cuda_ctx,
                 if (scaled_pair) {
                     ggml_cuda_pair_scale_trace(up_scale, gate_scale);
                 }
+                if (ids == nullptr && !arena && !scaled_pair &&
+                        ggml_cuda_try_mul_mat_vec_q_dense_lane_glu(*cuda_ctx, src0, fusion_local.gate, src1, glu, fusion_local.glu_op, fusion_local.glu_limit)) {
+                    return 2;
+                }
                 ggml_cuda_mul_mat_vec_q(*cuda_ctx, arena ? &src0_c : src0, src1, arena ? &ids_c : ids, glu, &fusion_local);
                 return 2;   // the GLU at i + 2 is the last node the launch writes
             }
@@ -6828,6 +6833,9 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     // Dual-output mmvq fusion (owned by mmvq.cu).  The row concat runs first (the submitter's order, measured identical to
     // the reverse on gfx1100/gfx1201 -- see the block-15 notes in patches/README.md): it appends the rows of two more
     // same-src1 matmuls to the largest weight's launch, while the dual-output keeps the equal-height pair it owns.
+    if (const int n_lane_cat = ggml_cuda_try_mul_mat_vec_q_dense_lane_row_concat(*cuda_ctx, cgraph, i)) {
+        return n_lane_cat;
+    }
     if (const int n_row_concat = ggml_cuda_mul_mat_row_concat_try_fuse(*cuda_ctx, cgraph, i)) {
         return n_row_concat;
     }
@@ -7117,6 +7125,13 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
             const bool arena = fuse_serve_routed(cuda_ctx, bias_node, src0, nullptr, ids, &fusion_local, 5,
                                                  &src0_c, &ids_c, &gate_c, nullptr, &stand_down);
             if (stand_down) {
+                break;
+            }
+            if (ids == nullptr && !arena && bias_tensor->type == GGML_TYPE_F32 && ggml_is_contiguous(bias_tensor) &&
+                    bias_tensor->ne[0] == bias_node->ne[0] &&
+                    ggml_cuda_try_mul_mat_vec_q_dense_lane(*cuda_ctx, src0, src1, bias_node, true, (const float *) bias_tensor->data)) {
+                fused_mul_mat_vec = true;
+                fused_node_count  = has_view ? 3 : 2;
                 break;
             }
             ggml_cuda_mul_mat_vec_q(*cuda_ctx, arena ? &src0_c : src0, src1, arena ? &ids_c : ids, bias_node, &fusion_local);
