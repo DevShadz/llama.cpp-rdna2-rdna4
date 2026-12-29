@@ -14,7 +14,7 @@ typedef float (*vec_dot_q_cuda_t)(const void * __restrict__ vbq, const block_q8_
 // MoE expert matmul reduces exactly like the rest of that arch.  Scope it here,
 // once, for both selectors below: a per-quant gate is how the Q4_K/Q6_K arms
 // (the Q4_K_M expert types) once leaked onto gfx1151.
-#if !(defined(RDNA4) || defined(RDNA3_0))
+#if !(defined(RDNA4) || defined(RDNA3_0) || defined(RDNA2))
 #define GGML_CUDA_MMVQ_MOE_DENSE 1
 #endif
 
@@ -55,7 +55,7 @@ static constexpr __device__ vec_dot_q_cuda_t get_vec_dot_q_cuda(ggml_type type, 
 #if defined(GGML_CUDA_Q6K_DENSE_VDR4)
         // dense Q6_K, 32-element form (RDNA4 opt-in -DGGML_HIP_RDNA4_Q6K_DENSE_VDR4); MoE keeps the 16-element chunk
         case GGML_TYPE_Q6_K:    return moe ? vec_dot_q6_K_q8_1_vdr2 : vec_dot_q6_K_q8_1_vdr4_dense;
-#elif !defined(GGML_HIP_Q6K_DENSE_VDR1) && (defined(RDNA4) || defined(RDNA3_0))
+#elif !defined(GGML_HIP_Q6K_DENSE_VDR1) && (defined(RDNA4) || defined(RDNA3_0) || defined(RDNA2))
         // the 16-element chunk with its HIP-optimised unpack; with the VDR=1 escape every arch
         // takes the generic kernel (whose VDR comes from the same macro)
         case GGML_TYPE_Q6_K:    return vec_dot_q6_K_q8_1_vdr2;

@@ -464,6 +464,16 @@ int ggml_cuda_moe_weighted_reduction_try_fuse(ggml_backend_cuda_context & ctx, c
     if (ctx.mwr_done_graph == cgraph && ctx.mwr_done_idx == i && merge == nullptr) {
         ctx.mwr_done_graph = nullptr;
         ctx.mwr_done_idx   = -1;
+        if (ctx.mwr_shexp_done != nullptr && ctx.mwr_shexp_done_idx >= i + count &&
+                ctx.mwr_shexp_done_idx < cgraph->n_nodes &&
+                cgraph->nodes[ctx.mwr_shexp_done_idx] == ctx.mwr_shexp_done) {
+            const int skip = ctx.mwr_shexp_done_idx - i;
+            ctx.mwr_shexp_done     = nullptr;
+            ctx.mwr_shexp_done_idx = -1;
+            return skip;
+        }
+        ctx.mwr_shexp_done     = nullptr;
+        ctx.mwr_shexp_done_idx = -1;
         return count - 1;
     }
     if (ggml_cuda_mwr_debug()) GGML_LOG_INFO("MWR FUSED %s\n", cgraph->nodes[i]->name);
@@ -479,6 +489,8 @@ void ggml_cuda_mwr_fold_mark(ggml_backend_cuda_context & ctx, const ggml_cgraph 
     static const bool disable_mwr = [] { const char * e = getenv("GGML_CUDA_DISABLE_MWR"); return e != nullptr && std::atoi(e); }();
     (void) ggml_cuda_mwr_exact();   // names the arm under GGML_CUDA_MWR_DEBUG even when both paths are switched off
     ctx.mwr_fold_experts = nullptr;
+    ctx.mwr_shexp_dst    = nullptr;
+    ctx.mwr_shexp_idx    = -1;
     const ggml_tensor * node = cgraph->nodes[i];
     const bool bf16_chain = node->type == GGML_TYPE_BF16;
     if (!on || disable_mwr || node->op != GGML_OP_MUL_MAT_ID ||
@@ -547,4 +559,60 @@ void ggml_cuda_mwr_fold_mark(ggml_backend_cuda_context & ctx, const ggml_cgraph 
     static const bool add_fused = [] { const char * e = getenv("GGML_CUDA_DISABLE_FUSED_ADDMUL"); return e == nullptr || atoi(e) == 0; }();
     ctx.mwr_fold_bf16_add_fused = add_fused;
     ctx.mwr_fold_log      = ggml_cuda_mwr_debug();
+
+    // Shared-expert down fold (1 token, Q8_0): if a matching shared-expert down MUL_MAT immediately follows
+    // the MWR reduction, run it as the extra blockIdx.y lane in this same mul_mat_vec_q_moe launch and skip it
+    // when the MWR node retires.  GGML_CUDA_MWR_SHEXP_FOLD=0: off.
+    static const bool mwr_shexp_on = [] { const char * e = getenv("GGML_CUDA_MWR_SHEXP_FOLD"); return e == nullptr || atoi(e) != 0; }();
+    if (mwr_shexp_on && match.expert_scale == nullptr && wscale == nullptr &&
+            ggml_cuda_info().devices[ctx.device].warp_size == 32) {
+        int s = i + 1 + match.node_count;
+        int nview = 0;
+        while (s < cgraph->n_nodes && nview < 4 &&
+               (cgraph->nodes[s]->op == GGML_OP_VIEW || cgraph->nodes[s]->op == GGML_OP_RESHAPE ||
+                cgraph->nodes[s]->op == GGML_OP_NONE)) {
+            if (cgraph->nodes[s]->op != GGML_OP_NONE) {
+                ++nview;
+            }
+            ++s;
+        }
+        if (s < cgraph->n_nodes && cgraph->nodes[s]->op == GGML_OP_MUL_MAT) {
+            ggml_tensor * sh = cgraph->nodes[s];
+            const ggml_tensor * sw = sh->src[0];
+            const ggml_tensor * sy = sh->src[1];
+            const bool shape_ok = sw != nullptr && sy != nullptr &&
+                sw->type == GGML_TYPE_Q8_0 && sy->type == GGML_TYPE_F32 && sh->type == GGML_TYPE_F32 &&
+                ggml_is_matrix(sw) && ggml_is_contiguous(sw) && ggml_is_contiguous(sy) && ggml_is_contiguous(sh) &&
+                sw->ne[0] == node->src[0]->ne[0] && sw->ne[1] == node->src[0]->ne[1] &&
+                sw->ne[0] % QK8_0 == 0 && sh->ne[0] == node->ne[0] &&
+                sh->ne[1] == 1 && sh->ne[2] == 1 && sh->ne[3] == 1 &&
+                sy->ne[1] == 1 && sy->ne[2] == 1 && sy->ne[3] == 1 &&
+                sw->buffer != nullptr && ggml_backend_buffer_get_usage(sw->buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
+                ggml_get_src_scale(sh, 0) == nullptr;
+            if (shape_ok) {
+                const auto root_of = [](const ggml_tensor * t) { while (t->view_src) t = t->view_src; return t; };
+                const ggml_tensor * sy_root = root_of(sy);
+                bool dep_ok = true;
+                for (int k = i; k < s && dep_ok; ++k) {
+                    if (cgraph->nodes[k] == sy_root || cgraph->nodes[k] == sy) {
+                        dep_ok = false;
+                    }
+                }
+                const auto ov = [](const ggml_tensor * a, const ggml_tensor * b) {
+                    if (!a || !b || !a->data || !b->data) {
+                        return false;
+                    }
+                    const uintptr_t a0 = (uintptr_t) a->data, a1 = a0 + ggml_nbytes(a);
+                    const uintptr_t b0 = (uintptr_t) b->data, b1 = b0 + ggml_nbytes(b);
+                    return a0 < b1 && b0 < a1;
+                };
+                if (dep_ok && !ov(sh, node) && !ov(sh, node->src[1]) && !ov(sh, ids) &&
+                        !ov(sh, match.weights) && !ov(sh, match.dst) && !ov(sh, sy) &&
+                        !ov(sy, node) && !ov(sy, match.dst)) {
+                    ctx.mwr_shexp_dst = sh;
+                    ctx.mwr_shexp_idx = s;
+                }
+            }
+        }
+    }
 }

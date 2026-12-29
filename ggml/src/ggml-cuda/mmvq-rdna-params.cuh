@@ -18,8 +18,16 @@
 // the launch it replaces, see ggml_cuda_op_ssm_gate_beta / _conv_l2_gatebeta /
 // _shexp_down_gate.)
 static constexpr __host__ __device__ int calc_nwarps_weight(ggml_type type, int ncols_dst, mmvq_parameter_table_id table_id, bool long_k, bool small_m = false) {
-    if (table_id == MMVQ_PARAMETERS_RDNA4 && type == GGML_TYPE_Q8_0 && !long_k && ncols_dst <= MMVQ_MAX_BATCH_SIZE) {
-        return 8;
+    if (table_id == MMVQ_PARAMETERS_RDNA4 && ncols_dst <= MMVQ_MAX_BATCH_SIZE) {
+        if (type == GGML_TYPE_Q8_0 && !long_k) {
+            return 8;
+        }
+        if (type == GGML_TYPE_IQ4_NL) {
+            // IQ4_NL uses 18-byte blocks (2-byte aligned ushort loads + table lookup); 1 warp/block
+            // severely underutilizes RDNA4 (~39% slower than 4 warps). 4 warps hides load/LUT
+            // latency while keeping W=1..8 band-uniform. small_m=true restores 1 warp.
+            return small_m ? 1 : 4;
+        }
     }
     return calc_nwarps(type, ncols_dst, table_id, false, false, small_m);
 }

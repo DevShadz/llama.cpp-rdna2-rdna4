@@ -476,6 +476,44 @@
                 }
             }
         }
+        // Dense 1-token fused gate/up + GLU -> inline Q8_1 emission into ctx.q8_1_cache for ffn_down
+        // (bit-exact to quantize_q8_1; eliminates standalone quantize_row_q8_1_cuda on dense FFN layers).
+        if constexpr (has_fusion && ncols_dst == 1) {
+            if (warp_size == 32 && use_gate && !use_dst_gate && !use_conv_input && fusion.glu_q8 != nullptr) {
+                const int rows_valid = (rows_per_cuda_block == 1) ? 1 :
+                    min(rows_per_cuda_block, (int) stride_col_dst - row0);
+                const int g = row0 / QK8_1;
+                int * cnt = fusion.glu_q8_cnt + g;
+                __threadfence();
+                int prev = 0;
+                if (threadIdx.x == 0) {
+                    prev = atomicAdd(cnt, rows_valid);
+                }
+                prev = ggml_cuda_shfl(prev, 0, 32);
+                if (prev + rows_valid == QK8_1) {
+                    __threadfence();
+                    const float xi = GGML_CUDA_NT_LOAD(&dst_ptr[g*QK8_1 + threadIdx.x]);
+                    float amax = fabsf(xi);
+                    amax = warp_reduce_max<QK8_1>(amax);
+                    const float  d = amax / 127.0f;
+                    const int8_t q = amax == 0.0f ? 0 : roundf(xi / d);
+                    const float  sum = d * warp_reduce_sum<QK8_1, true>((int) q);
+                    block_q8_1 * yq = fusion.glu_q8 + g;
+                    yq->qs[threadIdx.x] = q;
+                    if (threadIdx.x == 0) {
+                        yq->ds = make_half2(d, sum);
+                        *cnt = 0;
+                    }
+                    if (g == (int) (stride_col_dst / QK8_1) - 1 && fusion.glu_q8_stride_channel > stride_col_dst / QK8_1) {
+                        char * pad0 = (char *) (fusion.glu_q8 + stride_col_dst / QK8_1);
+                        char * pad1 = (char *) (fusion.glu_q8 + fusion.glu_q8_stride_channel);
+                        for (char * p = pad0 + threadIdx.x; p < pad1; p += QK8_1) {
+                            *p = 0;
+                        }
+                    }
+                }
+            }
+        }
     }
 
     if constexpr (!has_fusion) {
