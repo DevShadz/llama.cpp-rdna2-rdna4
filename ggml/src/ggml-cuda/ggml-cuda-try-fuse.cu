@@ -40,6 +40,7 @@
 #include "ggml-cuda/indexer-score.cuh"
 #include "ggml-cuda/fwht.cuh"
 #include "ggml-cuda/gdn-conv.cuh"
+#include "ggml-cuda/gdn-norm-gate.cuh"
 #include "ggml-cuda/ple-conv.cuh"
 #include "ggml-cuda/getrows.cuh"
 #include "ggml-cuda/im2col.cuh"
@@ -2852,11 +2853,13 @@ static int ggml_cuda_gdn_norm_gate_match(const ggml_cgraph * cgraph, int s, bool
 // computes everything as before.  GGML_CUDA_FUSE_GDN_NG=0: off.
 static void ggml_cuda_gdn_ng_arm(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, int i) {
     static const bool on = [] { const char * e = getenv("GGML_CUDA_FUSE_GDN_NG"); return e == nullptr || atoi(e) != 0; }();
+    static const bool silu_on = [] { const char * e = getenv("GGML_CUDA_FUSE_GDN_NG_SILU"); return e == nullptr || atoi(e) != 0; }();
     const ggml_tensor * gdn = cgraph->nodes[i];
     if (gdn->op != GGML_OP_GATED_DELTA_NET) {
         return;
     }
     cuda_ctx->gdn_ng_req = {};
+    ggml_cuda_gdn_ng_set_silu(false);
     if (!on || gdn->src[2] == nullptr) {
         return;
     }
@@ -2864,13 +2867,11 @@ static void ggml_cuda_gdn_ng_arm(ggml_backend_cuda_context * cuda_ctx, const ggm
     const int64_t H   = gdn->src[2]->ne[1];
     // At an MTP verify width the rs_replay pending-row stores (views, reshapes and CPYs into cache leaves, which the
     // GDN launch itself performs) sit between the GDN and its norm: past the first 8 nodes the scan only steps over
-    // those, up to 32 nodes (RDNA3_0 and RDNA4, where the replay launch with the finisher at T > 1 was measured, and only in
-    // a graph with the merged gate / beta form, ctx.gdn_merged_gb; the gate operand and the norm weight must not be what a
-    // store writes).  GGML_CUDA_GDN_NG_REPLAY=0: the first 8 nodes only, as
-    // before.
+    // those, up to 32 nodes (RDNA2, RDNA3_0 and RDNA4).  GGML_CUDA_GDN_NG_REPLAY=0: the first 8 nodes only, as before.
     static const bool replay_scan_env = [] { const char * e = getenv("GGML_CUDA_GDN_NG_REPLAY"); return e == nullptr || atoi(e) != 0; }();
     const int  replay_cc   = ggml_cuda_info().devices[cuda_ctx->device].cc;
-    const bool replay_scan = replay_scan_env && cuda_ctx->gdn_merged_gb && (GGML_CUDA_CC_IS_RDNA3_0(replay_cc) || GGML_CUDA_CC_IS_RDNA4(replay_cc));
+    const bool replay_scan = replay_scan_env && cuda_ctx->gdn_merged_gb &&
+        (GGML_CUDA_CC_IS_RDNA2(replay_cc) || GGML_CUDA_CC_IS_RDNA3_0(replay_cc) || GGML_CUDA_CC_IS_RDNA4(replay_cc));
     int  rn_idx = -1;
     bool stores = true;   // every node after the GDN so far is a view-like op or a CPY into a cache leaf
     const ggml_tensor * store_roots[32];
@@ -2903,12 +2904,15 @@ static void ggml_cuda_gdn_ng_arm(ggml_backend_cuda_context * cuda_ctx, const ggm
     if (S_v != 128 || rn_idx < 0) {
         return;
     }
+    const bool allow_silu = silu_on && ggml_cuda_gdn_norm_gate_silu_on();
     for (int s = rn_idx + 2; s < cgraph->n_nodes && s <= rn_idx + 32; ++s) {
         const ggml_tensor * un = cgraph->nodes[s];
-        if (un->op != GGML_OP_UNARY || ggml_get_unary_op(un) != GGML_UNARY_OP_SIGMOID) {
+        const bool is_sig  = un->op == GGML_OP_UNARY && ggml_get_unary_op(un) == GGML_UNARY_OP_SIGMOID;
+        const bool is_silu = allow_silu && un->op == GGML_OP_UNARY && ggml_get_unary_op(un) == GGML_UNARY_OP_SILU;
+        if (!is_sig && !is_silu) {
             continue;
         }
-        if (ggml_cuda_gdn_norm_gate_match(cgraph, s, false, (const ggml_cuda_use_counts *) cuda_ctx->use_counts_cur) != rn_idx) {
+        if (ggml_cuda_gdn_norm_gate_match(cgraph, s, is_silu, (const ggml_cuda_use_counts *) cuda_ctx->use_counts_cur) != rn_idx) {
             return;
         }
         // the gate operand must be computed before this GDN launch (a leaf, or a node ahead of it)
@@ -2959,6 +2963,7 @@ static void ggml_cuda_gdn_ng_arm(ggml_backend_cuda_context * cuda_ctx, const ggm
         req.gate_at   = s;
         req.gate_skip = direct ? 1 : 2;
         cuda_ctx->gdn_ng_req = req;
+        ggml_cuda_gdn_ng_set_silu(is_silu);
         return;
     }
 }
@@ -5152,7 +5157,7 @@ static int ggml_cuda_try_fuse_hc_weights(ggml_backend_cuda_context * cuda_ctx, g
         const bool    gated = ggml_get_op_params_i32(pre, 1) != 0;
         if (pre->src[1] == dst && pre->type == GGML_TYPE_F32 && !gated && (pre->flags & GGML_TENSOR_FLAG_COMPUTE) &&
             !ggml_cuda_tensors_overlap(x, pre) && !ggml_cuda_tensors_overlap(scale_in, pre) && !ggml_cuda_tensors_overlap(base, pre)) {
-            ggml_cuda_op_dsv4_hc_pre(*cuda_ctx, pre, dst);
+            ggml_cuda_op_dsv4_hc_pre(*cuda_ctx, pre, dst, ggml_cuda_tensor_wants_bf16_src1(*cuda_ctx, cgraph, j, pre));
             return j - i;
         }
     }
@@ -5297,7 +5302,7 @@ static int ggml_cuda_get_rows_batch_try_fuse(ggml_backend_cuda_context * ctx, co
     static const bool f32gb_rows = [] { const char * e = getenv("GGML_CUDA_GDN_FRONT_GB_ROWS"); return e == nullptr || atoi(e) != 0; }();
     int until = -1;
     const int  grb_cc = ggml_cuda_info().devices[ctx->device].cc;
-    const bool grb_arch = (GGML_CUDA_CC_IS_RDNA3_0(grb_cc) || GGML_CUDA_CC_IS_RDNA4(grb_cc)) && ctx->gdn_grb_rec.cont == nullptr;
+    const bool grb_arch = (GGML_CUDA_CC_IS_RDNA3_0(grb_cc) || GGML_CUDA_CC_IS_RDNA4(grb_cc) || GGML_CUDA_CC_IS_RDNA2(grb_cc)) && ctx->gdn_grb_rec.cont == nullptr;
     const int ci = !grb_arch ? -1 :
         ctx->gdn_merged_gb ? (q8gb_rows  ? ggml_cuda_gdn_conv_front_cont_after(cgraph, mem[n - 1], &until, true)  : -1) :
                              (f32gb_rows ? ggml_cuda_gdn_conv_front_cont_after(cgraph, mem[n - 1], &until, false) : -1);
@@ -5741,9 +5746,14 @@ static int ggml_cuda_gate_up_pair_try_fuse(ggml_backend_cuda_context * cuda_ctx,
             // lost to the cap 64).
             const bool moe_mmq_type = src0->type == GGML_TYPE_Q3_K || src0->type == GGML_TYPE_Q4_K ||
                                       src0->type == GGML_TYPE_Q5_K || src0->type == GGML_TYPE_Q8_0 ||
-                                      src0->type == GGML_TYPE_Q6_K;
+                                      src0->type == GGML_TYPE_Q6_K || src0->type == GGML_TYPE_IQ4_XS;
+            static const bool rdna2_moe_gate_fuse = [] {
+                const char * e = getenv("GGML_CUDA_RDNA2_MOE_GATE_FUSE");
+                return e == nullptr || atoi(e) != 0;
+            }();
             if (op == GGML_OP_MUL_MAT_ID && ids != nullptr && !scaled_pair && !disable_moe_mmq &&
-                    (GGML_CUDA_CC_IS_RDNA4(cc) || GGML_CUDA_CC_IS_RDNA3_5(cc) || GGML_CUDA_CC_IS_RDNA3_0(cc)) && moe_mmq_type &&
+                    (GGML_CUDA_CC_IS_RDNA4(cc) || GGML_CUDA_CC_IS_RDNA3_5(cc) || GGML_CUDA_CC_IS_RDNA3_0(cc) ||
+                     (GGML_CUDA_CC_IS_RDNA2(cc) && rdna2_moe_gate_fuse)) && moe_mmq_type &&
                     ggml_cuda_should_use_mmq(src0->type, cc, src1->ne[2], /*n_experts=*/src0->ne[2])) {
                 ggml_cuda_mm_fusion_args_host fusion_data{};
                 fusion_data.gate      = gate->src[0];
@@ -7445,7 +7455,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                     // GGML_CUDA_RMS_NORM_VEC=1 makes the stock rms_norm sum squares per float4, a different order than
                     // this kernel's scalar sum (the stock path for ncols <= 4096 is the scalar 1024-thread one), so the
                     // fusion stands down and the arm keeps the reduction order the option selected.
-                    if (canf && !ggml_cuda_rms_norm_vec() && ggml_cuda_op_dsv4_hc_post_rms_fused(*cuda_ctx, node, rms, mul)) {
+                    if (canf && !ggml_cuda_rms_norm_vec() && ggml_cuda_op_dsv4_hc_post_rms_fused(*cuda_ctx, node, rms, mul, ggml_cuda_tensor_wants_bf16_src1(*cuda_ctx, cgraph, g, mul))) {
                         if (ggml_cuda_hc_post_rms_debug()) {
                             GGML_LOG_INFO("hc-post-rms: i=%d fused=1 ncols=%lld hc=%lld tokens=%lld x=%p xn=%p\n",
                                     i, (long long) node->src[0]->ne[0], (long long) node->src[1]->ne[1],

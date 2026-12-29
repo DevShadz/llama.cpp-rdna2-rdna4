@@ -14,6 +14,10 @@
 #include "ggml-impl.h"
 #include "ggml-sched-moe-merge-plan.h"
 
+extern "C" bool ggml_gallocr_try_switch_layout(
+        ggml_gallocr_t galloc, struct ggml_cgraph * graph,
+        const int * node_buffer_ids, const int * leaf_buffer_ids);
+
 #include <assert.h>
 #include <limits.h>
 #include <stdarg.h>
@@ -3357,6 +3361,16 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
 
     // allocate graph
     if (backend_ids_changed || !ggml_gallocr_alloc_graph(sched->galloc, &sched->graph)) {
+        // try switching to another cached layout (e.g. alternating between prefill and decode plans)
+        // before falling through to a full re-reserve that would shrink size_max bounds
+        if (ggml_gallocr_try_switch_layout(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids)) {
+            for (int i = 0; i < sched->n_backends; i++) {
+                ggml_backend_synchronize(sched->backends[i]);
+            }
+            if (ggml_gallocr_alloc_graph(sched->galloc, &sched->graph)) {
+                return true;
+            }
+        }
 #ifndef NDEBUG
         GGML_LOG_DEBUG("%s: failed to allocate graph, reserving (backend_ids_changed = %d)\n", __func__, backend_ids_changed);
 #endif
@@ -4935,11 +4949,38 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
             // earlier split's output, issued on this backend's stream AFTER that split's event was recorded.  With
             // the allocator reusing that output's region for this input, the copy could overwrite the output
             // before it was copied out.  Record a fresh event on the split backend and make the source wait on it.
+            // Use a PER-COPY event from the ring, never sched->events[..][cur_copy]: re-recording that slot
+            // event at the tail of the in-flight previous ubatch made the next GGML_TENSOR_FLAG_INPUT copy
+            // (event_synchronize on the same slot) block the host until that ubatch finished, which killed
+            // pipeline parallelism.
             if (input_backend != split_backend && input_backend->iface.event_wait != NULL &&
-                sched->events[split_backend_id][sched->cur_copy] != NULL &&
+                split_backend->iface.event_record != NULL &&
                 !(input->buffer != NULL && ggml_backend_buffer_is_host(input->buffer))) {
-                ggml_backend_event_record(sched->events[split_backend_id][sched->cur_copy], split_backend);
-                ggml_backend_event_wait(input_backend, sched->events[split_backend_id][sched->cur_copy]);
+                static const bool pipe_slot_wait = [] {
+                    const char * e = GGML_ENV_STR("GGML_SCHED_PIPE_SLOT_WAIT");
+                    return e == nullptr || atoi(e) != 0;
+                }();
+                bool waited_slot = false;
+                if (sched->events[split_backend_id][sched->cur_copy] != NULL && pipe_slot_wait && sched->n_copies > 1) {
+                    bool single_split_on_backend = true;
+                    for (int s = 0; s < sched->n_splits; s++) {
+                        if (&sched->splits[s] != split && sched->splits[s].backend_id == split_backend_id) {
+                            single_split_on_backend = false;
+                            break;
+                        }
+                    }
+                    if (single_split_on_backend) {
+                        ggml_backend_event_wait(input_backend, sched->events[split_backend_id][sched->cur_copy]);
+                        waited_slot = true;
+                    }
+                }
+                if (!waited_slot) {
+                    ggml_backend_event_t dst_ev = ggml_backend_sched_next_copy_event(sched, split_backend_id);
+                    if (dst_ev != NULL) {
+                        ggml_backend_event_record(dst_ev, split_backend);
+                        ggml_backend_event_wait(input_backend, dst_ev);
+                    }
+                }
             }
             // A host-resident split input (a graph input or a small CPU-resident
             // intermediate: `inp_pos`, `attn_inp_k_idxs`, ...) is re-copied on every split of a
@@ -5575,11 +5616,17 @@ static enum ggml_status ggml_backend_sched_compute_split(ggml_backend_sched_t sc
         // worker threads do not contend with the GPU split's synchronous input copy, kernel
         // submission, or host-staged multi-GPU AllReduce.
         {
-            static const bool pause_cpu_handoff = []() {
+            static const int pause_cpu_handoff = []() {
                 const char * e = GGML_ENV_STR("GGML_SCHED_PAUSE_CPU_SPLIT");
-                return e == nullptr || atoi(e) != 0;
+                return e == nullptr ? 1 : atoi(e);
             }();
-            if (pause_cpu_handoff && split_id + 1 < sched->n_splits &&
+            // Skip pausing/waking CPU worker threads on tiny single-token decode splits (e.g. a 1-row
+            // token_embd GET_ROWS), which burns ~0.5 ms/tok on Windows without competing with GPU copies.
+            // GGML_SCHED_PAUSE_CPU_SPLIT=2 restores pausing every CPU->GPU split; =0 disables pausing.
+            const bool tiny_decode_cpu_split = pause_cpu_handoff == 1 &&
+                    split->graph.n_nodes <= 4 &&
+                    (split->graph.n_nodes == 0 || ggml_nbytes(split->graph.nodes[split->graph.n_nodes - 1]) <= 65536);
+            if (pause_cpu_handoff > 0 && !tiny_decode_cpu_split && split_id + 1 < sched->n_splits &&
                     ggml_backend_dev_type(ggml_backend_get_device(split_backend)) == GGML_BACKEND_DEVICE_TYPE_CPU &&
                     ggml_backend_dev_type(ggml_backend_get_device(sched->backends[sched->splits[split_id + 1].backend_id])) != GGML_BACKEND_DEVICE_TYPE_CPU) {
                 auto * reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(split_backend));
@@ -6537,7 +6584,18 @@ void ggml_backend_sched_set_eager_copies(ggml_backend_sched_t sched, bool enable
 
 void ggml_backend_sched_synchronize(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
-    for (int i = 0; i < sched->n_backends; i++) {
+    // Reverse order on Windows/WDDM waits once on the downstream GPU (which already depends on
+    // upstream GPUs via cross-device events), avoiding two separate WDDM host wakeups per token.
+    static const bool sync_reverse = [] {
+        const char * e = GGML_ENV_STR("GGML_SCHED_SYNC_REVERSE");
+#ifdef _WIN32
+        return e == nullptr || atoi(e) != 0;
+#else
+        return e != nullptr && atoi(e) != 0;
+#endif
+    }();
+    for (int idx = 0; idx < sched->n_backends; idx++) {
+        const int i = sync_reverse ? (sched->n_backends - 1 - idx) : idx;
         ggml_backend_synchronize(sched->backends[i]);
         // r220: every queued copy has completed, so no per-copy event can still be waited on.  Restarting
         // the rings keeps them from synchronizing on the host at every wrap in a long prefill.

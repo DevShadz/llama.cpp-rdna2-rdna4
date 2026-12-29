@@ -692,6 +692,11 @@ struct ggml_backend_cuda_context {
     bool                mwr_fold_log      = false;  // the MWR_DEBUG census lines for this fold
     const ggml_cgraph * mwr_done_graph   = nullptr;
     int                 mwr_done_idx     = -1;
+    // Shared-expert down projection (Q8_0) folded into the MoE down + MWR launch (1 token):
+    ggml_tensor *       mwr_shexp_dst      = nullptr;
+    int                 mwr_shexp_idx      = -1;
+    const ggml_tensor * mwr_shexp_done     = nullptr;
+    int                 mwr_shexp_done_idx = -1;
     // Q norm+rope deferred to its layer's K norm+rope node (one rms_norm_mul_rope_f32_qk_pair launch): the Q chain at
     // qk_pend_i of qk_pend_graph, the K chain at qk_pend_j
     const ggml_cgraph * qk_pend_graph = nullptr;
