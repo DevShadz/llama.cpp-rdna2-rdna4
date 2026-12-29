@@ -1821,7 +1821,8 @@ void llm_graph_result::set_max_nodes(int64_t max_nodes) {
 void llm_graph_result::reset() {
     t_inp_tokens  = nullptr;
     t_inp_embd    = nullptr;
-    t_logits      = nullptr;
+    t_logits       = nullptr;
+    t_logits_first = nullptr;
     t_embd        = nullptr;
     t_embd_pooled = nullptr;
     t_embd_span   = nullptr;
@@ -1869,6 +1870,9 @@ void llm_graph_result::set_inputs(const llama_ubatch * ubatch) {
 }
 
 void llm_graph_result::set_outputs(const llm_graph_params & params) {
+    if (t_logits_first != nullptr) {
+        ggml_set_output(t_logits_first);
+    }
     if (t_logits != nullptr) {
         ggml_set_output(t_logits);
     }
@@ -5525,11 +5529,23 @@ void llm_graph_context::build_logits() const {
     // the dense modules mark an embedding model: its outputs are the projected rows, see build_dense_out()
     const bool has_dense = model.dense_2_out_layers || model.dense_2_out_layers_b || model.dense_3_out_layers;
     if (cparams.embeddings && (pooling_type != LLAMA_POOLING_TYPE_NONE || has_dense)) {
-        res->t_logits = nullptr;
+        res->t_logits       = nullptr;
+        res->t_logits_first = nullptr;
     }
 
     // the models declare t_logits without expanding it, so the LM head is computed only when it is expanded here
-    if (res->t_logits != nullptr) {
+    if (res->t_logits_first != nullptr && res->t_logits != nullptr) {
+        if (!samplers.empty()) {
+            // In-graph samplers expect a single contiguous [n_vocab, n_outputs] tensor.
+            res->t_logits = ggml_concat(ctx0, res->t_logits_first, res->t_logits, 0);
+            res->t_logits_first = nullptr;
+            ggml_build_forward_expand(gf, res->t_logits);
+        } else {
+            // Expand first half (ROCm0) before second half (ROCm1) so both GPUs run concurrently.
+            ggml_build_forward_expand(gf, res->t_logits_first);
+            ggml_build_forward_expand(gf, res->t_logits);
+        }
+    } else if (res->t_logits != nullptr) {
         ggml_build_forward_expand(gf, res->t_logits);
     }
 }

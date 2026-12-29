@@ -1108,6 +1108,42 @@ enum llm_arch llama_model_loader::get_arch() const {
     return llm_kv.arch;
 }
 
+bool llama_model_loader::split_output_weight(int64_t n0) {
+    auto it = weights_map.find("output.weight");
+    if (it == weights_map.end() || weights_map.find("output_first.weight") != weights_map.end()) {
+        return false;
+    }
+    const ggml_tensor * orig = it->second.tensor;
+    if (orig == nullptr || orig->ne[2] != 1 || orig->ne[3] != 1 || n0 <= 0 || n0 >= orig->ne[1]) {
+        return false;
+    }
+    const uint16_t orig_idx  = it->second.idx;
+    const size_t   orig_offs = it->second.offs;
+    const size_t   row_bytes = ggml_row_size(orig->type, orig->ne[0]);
+
+    ggml_init_params params = {
+        /*.mem_size   =*/ ggml_tensor_overhead() * 8,
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    split_meta_ctx.reset(ggml_init(params));
+    if (!split_meta_ctx) {
+        return false;
+    }
+
+    ggml_tensor * t0 = ggml_new_tensor_2d(split_meta_ctx.get(), orig->type, orig->ne[0], n0);
+    ggml_set_name(t0, "output_first.weight");
+    ggml_tensor * t1 = ggml_new_tensor_2d(split_meta_ctx.get(), orig->type, orig->ne[0], orig->ne[1] - n0);
+    ggml_set_name(t1, "output.weight");
+
+    it->second.offs   = orig_offs + (size_t) n0 * row_bytes;
+    it->second.tensor = t1;
+    weights_map.emplace("output_first.weight", llama_tensor_weight(orig_idx, orig_offs, t0));
+    n_tensors++;
+    output_first_rows = n0;
+    return true;
+}
+
 const llama_model_loader::llama_tensor_weight * llama_model_loader::get_weight(const char * name) const {
     auto pos = weights_map.find(name);
     if (pos != weights_map.end()) {

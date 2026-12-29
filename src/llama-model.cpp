@@ -2429,6 +2429,49 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     // assign the output layer
     pimpl->dev_output = dev_place[n_layer_place];
 
+    // Zero-copy bandwidth-weighted split of output.weight across dev_layer(0) and dev_output() (R201/R203).
+    // GGML_ENV: LLAMA_OUTPUT_HALVES=0 disables; LLAMA_OUTPUT_SPLIT_PCT=10..90 overrides % on dev_layer(0).
+    {
+        static const bool output_halves_on = [] {
+            const char * e = getenv("LLAMA_OUTPUT_HALVES");
+            return e == nullptr || atoi(e) != 0;
+        }();
+        if (output_halves_on && split_mode == LLAMA_SPLIT_MODE_LAYER &&
+                (arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_QWEN35) &&
+                !pimpl->dev_layer.empty() && pimpl->dev_layer[0].dev != nullptr &&
+                pimpl->dev_output.dev != nullptr && pimpl->dev_layer[0].dev != pimpl->dev_output.dev &&
+                ggml_backend_dev_type(pimpl->dev_layer[0].dev) == GGML_BACKEND_DEVICE_TYPE_GPU &&
+                ggml_backend_dev_type(pimpl->dev_output.dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+            const auto * w_out = ml.get_weight("output.weight");
+            if (w_out != nullptr && w_out->tensor != nullptr && w_out->tensor->ne[1] >= 1024 &&
+                    ml.get_weight("output.scale") == nullptr &&
+                    ml.get_tensor_meta("d2t") == nullptr) {
+                int pct = 50;
+                const char * pct_env = getenv("LLAMA_OUTPUT_SPLIT_PCT");
+                if (pct_env != nullptr) {
+                    const int v = atoi(pct_env);
+                    if (v >= 10 && v <= 90) {
+                        pct = v;
+                    }
+                } else {
+                    size_t free0 = 0, total0 = 0, free1 = 0, total1 = 0;
+                    ggml_backend_dev_memory(pimpl->dev_layer[0].dev, &free0, &total0);
+                    ggml_backend_dev_memory(pimpl->dev_output.dev, &free1, &total1);
+                    pct = total0 > total1 ? 58 : (total0 < total1 ? 42 : 50);
+                }
+                const int64_t n_vocab_out = w_out->tensor->ne[1];
+                int64_t n0 = ((n_vocab_out * pct / 100) + 128) & ~255LL;
+                n0 = std::max<int64_t>(256, std::min<int64_t>(n_vocab_out - 256, n0));
+                if (ml.split_output_weight(n0)) {
+                    LLAMA_LOG_INFO("load_tensors: split output.weight (%lld/%lld rows, %d%%) across %s and %s (zero-copy)\n",
+                            (long long) n0, (long long) (n_vocab_out - n0), pct,
+                            ggml_backend_dev_name(pimpl->dev_layer[0].dev),
+                            ggml_backend_dev_name(pimpl->dev_output.dev));
+                }
+            }
+        }
+    }
+
     // issue #439: record WHERE the weights land, before the `-lme` plan runs.  The plan's memory-fit
     // arithmetic charges a weight to the pool it will occupy, so a device allocation on a platform where the
     // device has a pool of its own (a Windows/WDDM dedicated segment) is not charged against system RAM --
@@ -3167,8 +3210,11 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
         // blocks that are not model layers (e.g. the blocks of a head) go with the output
         buft_list_layer = (size_t) tn.bid < pimpl->dev_layer.size() ? pimpl->dev_layer.at(tn.bid).buft_list : pimpl->dev_output.buft_list;
     }
+    const buft_list_t * buft_list_output = (tn.tensor == LLM_TENSOR_OUTPUT_FIRST && !pimpl->dev_layer.empty())
+        ? pimpl->dev_layer[0].buft_list
+        : pimpl->dev_output.buft_list;
     ggml_tensor * t = ml.create_tensor(
-        hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, buft_list_layer,
+        hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, buft_list_output, buft_list_layer,
         tn, ne, flags);
 
     if (tn.suffix == nullptr || strcmp(tn.suffix, "weight") != 0 || (flags & llama_model_loader::TENSOR_NO_SCALE)) {

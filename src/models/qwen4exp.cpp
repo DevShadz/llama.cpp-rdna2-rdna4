@@ -806,10 +806,15 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
     hc_head_up   = create_tensor(tn(LLM_TENSOR_HC_HEAD_UP,   "weight"), { hc_lr, hc_dim }, trunk_flags);
 
     if (has_lm_head()) {
-        output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), { n_embd, n_vocab }, TENSOR_NOT_REQUIRED);
-        // tie_word_embeddings is false here: never tie to a token_embd a borrowing draft lacks
-        if (output == NULL && tok_embd != NULL) {
-            output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, TENSOR_DUPLICATED);
+        if (ml.output_first_rows > 0) {
+            output_first = create_tensor(tn(LLM_TENSOR_OUTPUT_FIRST, "weight"), { n_embd, ml.output_first_rows }, 0);
+            output       = create_tensor(tn(LLM_TENSOR_OUTPUT,       "weight"), { n_embd, n_vocab - ml.output_first_rows }, 0);
+        } else {
+            output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), { n_embd, n_vocab }, TENSOR_NOT_REQUIRED);
+            // tie_word_embeddings is false here: never tie to a token_embd a borrowing draft lacks
+            if (output == NULL && tok_embd != NULL) {
+                output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, TENSOR_DUPLICATED);
+            }
         }
     }
 
@@ -1679,9 +1684,18 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    cur = build_lora_mm(model.output, cur);
-    cb(cur, "result_output", -1);
-    res->t_logits = cur;
+    if (model.output_first != nullptr) {
+        ggml_tensor * lo0 = ggml_mul_mat(ctx0, model.output_first, cur);
+        cb(lo0, "result_output_first", -1);
+        ggml_tensor * lo1 = ggml_mul_mat(ctx0, model.output, cur);
+        cb(lo1, "result_output", -1);
+        res->t_logits_first = lo0;
+        res->t_logits       = lo1;
+    } else {
+        cur = build_lora_mm(model.output, cur);
+        cb(cur, "result_output", -1);
+        res->t_logits = cur;
+    }
 }
 
 // LLM_GRAPH_TYPE_DECODER_MTP draft head for qwen4exp.
@@ -1940,6 +1954,14 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
         cur = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 1, n_row), -INFINITY);
         cur = ggml_set_rows(ctx0, cur, ggml_reshape_2d(ctx0, sub, 1, n_sel), mtp_draft->ids);
         cur = ggml_reshape_2d(ctx0, cur, n_row, 1);
+    } else if (head_w == model.output && model.output_first != nullptr) {
+        ggml_tensor * lo0 = ggml_mul_mat(ctx0, model.output_first, cur);
+        cb(lo0, "result_output_first", -1);
+        ggml_tensor * lo1 = ggml_mul_mat(ctx0, model.output, cur);
+        cb(lo1, "result_output", -1);
+        res->t_logits_first = lo0;
+        res->t_logits       = lo1;
+        return;
     } else {
         cur = build_lora_mm(head_w, cur);
     }
@@ -3680,6 +3702,14 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     cb(Kcur, "Kcur", il);
     cb(Vcur, "Vcur", il);
 
+    // Emit Q, K, V back-to-back in the graph so mmvq row-concat / dual-output fuses them into one launch.
+    static const bool qkv_adjacent = [] { const char * e = getenv("LLAMA_QKV_ADJACENT"); return e == nullptr || atoi(e) != 0; }();
+    if (qkv_adjacent) {
+        ggml_build_forward_expand(gf, Qcur_full);
+        ggml_build_forward_expand(gf, Kcur);
+        ggml_build_forward_expand(gf, Vcur);
+    }
+
     ggml_tensor * Qcur = ggml_view_3d(ctx0, Qcur_full, n_embd_head, n_head, n_tokens,
         ggml_element_size(Qcur_full) * n_embd_head * 2,
         ggml_element_size(Qcur_full) * n_embd_head * 2 * n_head, 0);
@@ -3995,9 +4025,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
 
     // The shared expert is mirrored under -sm tensor while the MoE output is a partial sum: expanding the shared
     // expert first keeps it in the same meta-backend segment as the MoE (before the MoE AllReduce), so its Q8_1
-    // activation is quantized once for both instead of again after the segment boundary.  Node order only;
-    // LLAMA_SHEXP_FIRST=0 restores the old order (A/B).
-    static const bool shexp_first = [] { const char * e = getenv("LLAMA_SHEXP_FIRST"); return e == nullptr || atoi(e) != 0; }();
+    // activation is quantized once for both instead of again after the segment boundary. Under -sm layer there
+    // is no MoE AllReduce split, so keeping MoE first lets graph_optimize fuse routed+shared gate/up and down
+    // launches (-120 HIP launches/token on Qwen4-35B-A3B). LLAMA_SHEXP_FIRST=0/1 overrides the default.
+    static const int shexp_first_env = [] { const char * e = getenv("LLAMA_SHEXP_FIRST"); return e == nullptr ? -1 : atoi(e); }();
+    const bool shexp_first = shexp_first_env >= 0 ? (shexp_first_env != 0) : llm_split_mode_is_tensor_like(model.split_mode());
     ggml_tensor * ffn_shexp = nullptr;
     if (model.layers[il].ffn_up_shexp != nullptr) {
         ffn_shexp =

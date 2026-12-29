@@ -54,6 +54,8 @@ struct llama_model_loader {
 
         ggml_tensor * tensor;
 
+        llama_tensor_weight(uint16_t idx, size_t offs, ggml_tensor * tensor) : idx(idx), offs(offs), tensor(tensor) {}
+
         llama_tensor_weight(const llama_file * file, uint16_t idx, const struct gguf_context * gguf_ctx, ggml_tensor * tensor) : idx(idx), tensor(tensor) {
             const int tensor_idx = gguf_find_tensor(gguf_ctx,  ggml_get_name(tensor));
             if (tensor_idx < 0) {
@@ -539,6 +541,11 @@ struct llama_model_loader {
     // row-granular manager (qwen4exp first; the other three TENSOR_READ_LAZY
     // arches stay on the mapping fallback until ported).
     bool lazy_manager_capable() const;
+
+    ggml_context_ptr split_meta_ctx;
+    int64_t output_first_rows = 0;
+
+    bool split_output_weight(int64_t n0);
 
     const llama_tensor_weight * get_weight(const char * name) const;
 

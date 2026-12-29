@@ -51,11 +51,16 @@ void llama_model_qwen35::load_arch_tensors(llama_model_loader & ml) {
     // output
     output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), { n_embd }, 0);
     if (has_lm_head()) {
-        output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), { n_embd, n_vocab_out }, TENSOR_NOT_REQUIRED);
+        if (ml.output_first_rows > 0) {
+            output_first = create_tensor(tn(LLM_TENSOR_OUTPUT_FIRST, "weight"), { n_embd, ml.output_first_rows }, 0);
+            output       = create_tensor(tn(LLM_TENSOR_OUTPUT,       "weight"), { n_embd, n_vocab - ml.output_first_rows }, 0);
+        } else {
+            output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), { n_embd, n_vocab_out }, TENSOR_NOT_REQUIRED);
 
-        // if output is NULL, init from the input tok embed
-        if (output == NULL) {
-            output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, TENSOR_DUPLICATED);
+            // if output is NULL, init from the input tok embed
+            if (output == NULL) {
+                output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, TENSOR_DUPLICATED);
+            }
         }
     }
 
@@ -261,10 +266,19 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
     }
 
     // LM head
-    cur = build_lora_mm(model.output, cur);
+    if (model.output_first != nullptr) {
+        ggml_tensor * lo0 = ggml_mul_mat(ctx0, model.output_first, cur);
+        cb(lo0, "result_output_first", -1);
+        ggml_tensor * lo1 = ggml_mul_mat(ctx0, model.output, cur);
+        cb(lo1, "result_output", -1);
+        res->t_logits_first = lo0;
+        res->t_logits       = lo1;
+    } else {
+        cur = build_lora_mm(model.output, cur);
 
-    cb(cur, "result_output", -1);
-    res->t_logits = cur;
+        cb(cur, "result_output", -1);
+        res->t_logits = cur;
+    }
 }
 
 std::pair<ggml_tensor *, ggml_tensor *> llama_model_qwen35::graph::build_qkvz(
@@ -510,6 +524,12 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
     cb(k_conv, "k_conv_predelta", il);
     cb(v_conv, "v_conv_predelta", il);
 
+    // Ensure gate z is scheduled ahead of GATED_DELTA_NET on decode/verify batches so the
+    // backend's GDN norm+gate+Q8_1 finisher (GGML_CUDA_FUSE_GDN_NG_SILU) can fuse it in-kernel.
+    if (ubatch.n_tokens <= 16) {
+        ggml_build_forward_expand(gf, z);
+    }
+
     ggml_tensor * output = build_recurrent_attn(inp, ssm_states_all, q_conv, k_conv, v_conv, gate, beta, state, il);
 
     // z: [head_dim, n_heads, n_tokens, n_seqs] -> [n_heads * n_tokens * n_seqs, head_dim]
@@ -726,6 +746,14 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
         cur = ggml_set_rows(ctx0, cur, ggml_reshape_2d(ctx0, sub, 1, n_sel), mtp_draft->ids);
         cur = ggml_reshape_2d(ctx0, cur, n_row, 1);
         cb(cur, "result_output_mtp_vocab", -1);
+    } else if (head_w == model.output && model.output_first != nullptr && !model.d2t) {
+        ggml_tensor * lo0 = ggml_mul_mat(ctx0, model.output_first, cur);
+        cb(lo0, "result_output_first", -1);
+        ggml_tensor * lo1 = ggml_mul_mat(ctx0, model.output, cur);
+        cb(lo1, "result_output", -1);
+        res->t_logits_first = lo0;
+        res->t_logits       = lo1;
+        return;
     } else {
         cur = build_lora_mm(head_w, cur);
         cb(cur, "result_output", -1);

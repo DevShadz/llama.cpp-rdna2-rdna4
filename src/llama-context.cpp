@@ -4777,19 +4777,38 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
         }
     }
 
-    auto * t_logits  = res->get_logits();
-    auto * t_embd    = res->get_embd_pooled() ? res->get_embd_pooled() : res->get_embd();
-    auto * t_h_nextn = cparams.embeddings_nextn ? res->get_h_nextn() : nullptr;
+    auto * t_logits       = res->get_logits();
+    auto * t_logits_first = res->get_logits_first();
+    auto * t_embd         = res->get_embd_pooled() ? res->get_embd_pooled() : res->get_embd();
+    auto * t_h_nextn      = cparams.embeddings_nextn ? res->get_h_nextn() : nullptr;
 
     auto * t_embd_span = ubatch.span ? res->get_embd_span() : nullptr;
 
     // extract logits
     if (logits.data && t_logits) {
-        ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
-        GGML_ASSERT(backend_res != nullptr);
-        GGML_ASSERT(logits.data != nullptr);
+        if (t_logits_first != nullptr) {
+            const int64_t n0 = t_logits_first->ne[0];
+            const int64_t n1 = t_logits->ne[0];
+            GGML_ASSERT(n0 + n1 == n_vocab);
+            ggml_backend_t b0 = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits_first);
+            ggml_backend_t b1 = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
+            GGML_ASSERT(b0 != nullptr && b1 != nullptr);
+            if (n_outputs == 1) {
+                ggml_backend_tensor_get_async(b0, t_logits_first, logits.data,      0, (size_t) n0 * sizeof(float));
+                ggml_backend_tensor_get_async(b1, t_logits,       logits.data + n0, 0, (size_t) n1 * sizeof(float));
+            } else {
+                for (int64_t r = 0; r < n_outputs; ++r) {
+                    ggml_backend_tensor_get_async(b0, t_logits_first, logits.data + r*n_vocab,      (size_t) (r*n0) * sizeof(float), (size_t) n0 * sizeof(float));
+                    ggml_backend_tensor_get_async(b1, t_logits,       logits.data + r*n_vocab + n0, (size_t) (r*n1) * sizeof(float), (size_t) n1 * sizeof(float));
+                }
+            }
+        } else {
+            ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
+            GGML_ASSERT(backend_res != nullptr);
+            GGML_ASSERT(logits.data != nullptr);
 
-        ggml_backend_tensor_get_async(backend_res, t_logits, logits.data, 0, n_outputs*n_vocab*sizeof(float));
+            ggml_backend_tensor_get_async(backend_res, t_logits, logits.data, 0, n_outputs*n_vocab*sizeof(float));
+        }
     }
 
     // extract embeddings
@@ -5372,9 +5391,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     auto extract_outputs = [&](const llm_graph_result * res, const llama_ubatch & ub, ggml_backend_sched_t sched_x,
                                int32_t n_outputs_cur, bool has_next) {
         n_outputs = n_outputs_cur;
-        auto * t_logits  = res->get_logits();
-        auto * t_embd    = cparams.embeddings       ? res->get_embd()     : nullptr;
-        auto * t_h_nextn = cparams.embeddings_nextn ? res->get_h_nextn()  : nullptr;
+        auto * t_logits       = res->get_logits();
+        auto * t_logits_first = res->get_logits_first();
+        auto * t_embd         = cparams.embeddings       ? res->get_embd()     : nullptr;
+        auto * t_h_nextn      = cparams.embeddings_nextn ? res->get_h_nextn()  : nullptr;
 
         if (t_embd && res->get_embd_pooled()) {
             t_embd = res->get_embd_pooled();
@@ -5393,13 +5413,32 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched_x, t_logits);
             GGML_ASSERT(backend_res != nullptr);
             GGML_ASSERT(logits.data != nullptr);
-
             float * logits_out = logits.data + n_outputs_prev*n_vocab;
 
             if (n_outputs) {
                 GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
                 GGML_ASSERT((n_outputs_prev + n_outputs)*n_vocab <= (int64_t) logits.size);
-                ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
+                if (t_logits_first != nullptr) {
+                    const int64_t n0 = t_logits_first->ne[0];
+                    const int64_t n1 = t_logits->ne[0];
+                    GGML_ASSERT(n0 + n1 == n_vocab);
+                    ggml_backend_t b0 = ggml_backend_sched_get_tensor_backend(sched_x, t_logits_first);
+                    ggml_backend_t b1 = ggml_backend_sched_get_tensor_backend(sched_x, t_logits);
+                    GGML_ASSERT(b0 != nullptr && b1 != nullptr);
+                    if (n_outputs == 1) {
+                        ggml_backend_tensor_get_async(b0, t_logits_first, logits_out,      0, (size_t) n0 * sizeof(float));
+                        ggml_backend_tensor_get_async(b1, t_logits,       logits_out + n0, 0, (size_t) n1 * sizeof(float));
+                    } else {
+                        for (int64_t r = 0; r < n_outputs; ++r) {
+                            ggml_backend_tensor_get_async(b0, t_logits_first, logits_out + r*n_vocab,      (size_t) (r*n0) * sizeof(float), (size_t) n0 * sizeof(float));
+                            ggml_backend_tensor_get_async(b1, t_logits,       logits_out + r*n_vocab + n0, (size_t) (r*n1) * sizeof(float), (size_t) n1 * sizeof(float));
+                        }
+                    }
+                } else {
+                    ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched_x, t_logits);
+                    GGML_ASSERT(backend_res != nullptr);
+                    ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
+                }
             }
         }
 
@@ -5540,6 +5579,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         // except for an embedding ubatch, which fills the host rows the draft reads.
         if (has_next && readback_sync && (n_outputs > 0 || layer_inp_read || nextn_read)) {
             if (!mtp_greedy_launched) {
+                sync_readback(t_logits_first, sched_x);
                 sync_readback(t_logits, sched_x);
             }
             sync_readback(t_embd, sched_x);
@@ -5676,9 +5716,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         //    ggml_graph_dump_dot(gf, NULL, "llama.dot");
         //}
 
-        auto * t_logits  = res->get_logits();
-        auto * t_embd    = cparams.embeddings       ? res->get_embd()     : nullptr;
-        auto * t_h_nextn = cparams.embeddings_nextn ? res->get_h_nextn()  : nullptr;
+        auto * t_logits       = res->get_logits();
+        auto * t_logits_first = res->get_logits_first();
+        auto * t_embd         = cparams.embeddings       ? res->get_embd()     : nullptr;
+        auto * t_h_nextn      = cparams.embeddings_nextn ? res->get_h_nextn()  : nullptr;
 
         if (t_embd && res->get_embd_pooled()) {
             t_embd = res->get_embd_pooled();
@@ -5697,13 +5738,32 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
             GGML_ASSERT(backend_res != nullptr);
             GGML_ASSERT(logits.data != nullptr);
-
             float * logits_out = logits.data + n_outputs_prev*n_vocab;
 
             if (n_outputs) {
                 GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
                 GGML_ASSERT((n_outputs_prev + n_outputs)*n_vocab <= (int64_t) logits.size);
-                ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
+                if (t_logits_first != nullptr) {
+                    const int64_t n0 = t_logits_first->ne[0];
+                    const int64_t n1 = t_logits->ne[0];
+                    GGML_ASSERT(n0 + n1 == n_vocab);
+                    ggml_backend_t b0 = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits_first);
+                    ggml_backend_t b1 = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
+                    GGML_ASSERT(b0 != nullptr && b1 != nullptr);
+                    if (n_outputs == 1) {
+                        ggml_backend_tensor_get_async(b0, t_logits_first, logits_out,      0, (size_t) n0 * sizeof(float));
+                        ggml_backend_tensor_get_async(b1, t_logits,       logits_out + n0, 0, (size_t) n1 * sizeof(float));
+                    } else {
+                        for (int64_t r = 0; r < n_outputs; ++r) {
+                            ggml_backend_tensor_get_async(b0, t_logits_first, logits_out + r*n_vocab,      (size_t) (r*n0) * sizeof(float), (size_t) n0 * sizeof(float));
+                            ggml_backend_tensor_get_async(b1, t_logits,       logits_out + r*n_vocab + n0, (size_t) (r*n1) * sizeof(float), (size_t) n1 * sizeof(float));
+                        }
+                    }
+                } else {
+                    ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
+                    GGML_ASSERT(backend_res != nullptr);
+                    ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
+                }
             }
         }
 
