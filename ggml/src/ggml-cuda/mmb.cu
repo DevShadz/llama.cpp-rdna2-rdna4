@@ -2482,6 +2482,13 @@ typedef int mmb_i8_frag_t __attribute__((ext_vector_type(2)));
 __device__ __forceinline__ mmb_i8_v8i mmb_i8_wmma(mmb_i8_frag_t a, mmb_i8_frag_t b, mmb_i8_v8i c) {
     return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a, true, b, c, false);
 }
+__device__ __forceinline__ mmb_i8_v8i mmb_i8_acc_init() {
+    constexpr int b = 0x4B400000;
+    return mmb_i8_v8i{b, b, b, b, b, b, b, b};
+}
+__device__ __forceinline__ float mmb_i8_acc_f32(const int x) {
+    return __int_as_float(x) - 12582912.0f;
+}
 __device__ __forceinline__ mmb_i8_frag_t mmb_i8_ld_frag(const uint8_t * p) {
     const uint2 v = *reinterpret_cast<const uint2 *>(p);
     return __builtin_bit_cast(mmb_i8_frag_t, v);
@@ -2498,6 +2505,12 @@ typedef int mmb_i8_frag_t __attribute__((ext_vector_type(4)));
 #define MMB_I8_ACC_M(e, hi) (2 * (e) + (hi))
 __device__ __forceinline__ mmb_i8_v8i mmb_i8_wmma(mmb_i8_frag_t a, mmb_i8_frag_t b, mmb_i8_v8i c) {
     return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, true, b, c, false);
+}
+__device__ __forceinline__ mmb_i8_v8i mmb_i8_acc_init() {
+    return mmb_i8_v8i{0, 0, 0, 0, 0, 0, 0, 0};
+}
+__device__ __forceinline__ float mmb_i8_acc_f32(const int x) {
+    return (float) x;
 }
 __device__ __forceinline__ mmb_i8_frag_t mmb_i8_ld_frag(const uint8_t * p) {
     const uint2 lo = *reinterpret_cast<const uint2 *>(p);
@@ -4551,7 +4564,7 @@ __global__ void mmb_q80_exact_gemm_kernel(
                 mmb_i8_v8i c[4];
 #pragma unroll
                 for (int in = 0; in < 4; ++in) {
-                    mmb_i8_v8i z = {0, 0, 0, 0, 0, 0, 0, 0};
+                    mmb_i8_v8i z = mmb_i8_acc_init();
                     c[in] = mmb_i8_wmma(a0, b0[in], z);
                 }
 #pragma unroll
@@ -4564,7 +4577,7 @@ __global__ void mmb_q80_exact_gemm_kernel(
                 for (int in = 0; in < 4; ++in) {
 #pragma unroll
                     for (int e = 0; e < 8; ++e) {
-                        acc[im][in][e] = fmaf((float) c[in][e] * dA[e], dBv[in], acc[im][in][e]);
+                        acc[im][in][e] = fmaf(mmb_i8_acc_f32(c[in][e]) * dA[e], dBv[in], acc[im][in][e]);
                     }
                 }
             }
@@ -4723,7 +4736,7 @@ __global__ void mmb_q80_exact_glu_kernel(
 #pragma unroll
                 for (int in = 0; in < 4; ++in) {
                     const mmb_i8_frag_t b = mmb_i8_ld_frag(Bs + (w_n * 64 + in * 16 + l16) * LD + k_off + MMB_I8_FRAG_OFFSET(hi));
-                    mmb_i8_v8i z = {0, 0, 0, 0, 0, 0, 0, 0};
+                    mmb_i8_v8i z = mmb_i8_acc_init();
                     cg[in] = mmb_i8_wmma(ag, b, z);
                     cu[in] = mmb_i8_wmma(au, b, z);
                 }
@@ -4749,7 +4762,7 @@ __global__ void mmb_q80_exact_glu_kernel(
                 for (int in = 0; in < 4; ++in) {
 #pragma unroll
                     for (int e = 0; e < 8; ++e) {
-                        acc_g[in][e] = fmaf((float) cg[in][e] * dg[e], dBv[in], acc_g[in][e]);
+                        acc_g[in][e] = fmaf(mmb_i8_acc_f32(cg[in][e]) * dg[e], dBv[in], acc_g[in][e]);
                     }
                 }
             }
@@ -4760,7 +4773,7 @@ __global__ void mmb_q80_exact_glu_kernel(
                 for (int in = 0; in < 4; ++in) {
 #pragma unroll
                     for (int e = 0; e < 8; ++e) {
-                        acc_u[in][e] = fmaf((float) cu[in][e] * du[e], dBv[in], acc_u[in][e]);
+                        acc_u[in][e] = fmaf(mmb_i8_acc_f32(cu[in][e]) * du[e], dBv[in], acc_u[in][e]);
                     }
                 }
             }
@@ -5342,13 +5355,13 @@ __global__ void mmb_kquant_exact_gemm_kernel(
                         const int bo = t * LD + k_off + MMB_I8_FRAG_OFFSET(hi);
                         const mmb_i8_frag_t b0 = mmb_i8_ld_frag(Bs + bo);
                         const mmb_i8_frag_t b1 = mmb_i8_ld_frag(Bs + bo + 16);
-                        mmb_i8_v8i z = {0, 0, 0, 0, 0, 0, 0, 0};
+                        mmb_i8_v8i z = mmb_i8_acc_init();
                         mmb_i8_v8i c = mmb_i8_wmma(a0, b0, z);
                         c = mmb_i8_wmma(a1, b1, c);
                         const float2 dsB = __half22float2(__builtin_bit_cast(half2, sx_raw[ib][t]));
 #pragma unroll
                         for (int e = 0; e < 8; ++e) {
-                            const float cf = (float) c[e];
+                            const float cf = mmb_i8_acc_f32(c[e]);
                             acc[im][in][e] += dmf[e].x * dsB.x * cf;
                             acc[im][in][e] += dmf[e].y * dsB.y;
                         }
@@ -5367,14 +5380,14 @@ __global__ void mmb_kquant_exact_gemm_kernel(
                         const int bo = t * LD + k_off + MMB_I8_FRAG_OFFSET(hi);
                         const mmb_i8_frag_t b0 = mmb_i8_ld_frag(Bs + bo);
                         const mmb_i8_frag_t b1 = mmb_i8_ld_frag(Bs + bo + 16);
-                        mmb_i8_v8i z = {0, 0, 0, 0, 0, 0, 0, 0};
+                        mmb_i8_v8i z = mmb_i8_acc_init();
                         const mmb_i8_v8i c0 = mmb_i8_wmma(a0, b0, z);
                         const mmb_i8_v8i c1 = mmb_i8_wmma(a1, b1, z);
                         const float dB = __uint_as_float(sx_raw[ib][t]);
 #pragma unroll
                         for (int e = 0; e < 8; ++e) {
-                            acc[im][in][e] += ((float) c0[e] * s0v[e]) * dB;
-                            acc[im][in][e] += ((float) c1[e] * s1v[e]) * dB;
+                            acc[im][in][e] += (mmb_i8_acc_f32(c0[e]) * s0v[e]) * dB;
+                            acc[im][in][e] += (mmb_i8_acc_f32(c1[e]) * s1v[e]) * dB;
                         }
                     }
                 }
@@ -5798,7 +5811,7 @@ __global__ void mmb_iq4nl_exact_gemm_kernel(
                 mmb_i8_v8i c[TN];
 #pragma unroll
                 for (int in = 0; in < TN; ++in) {
-                    mmb_i8_v8i z = {0, 0, 0, 0, 0, 0, 0, 0};
+                    mmb_i8_v8i z = mmb_i8_acc_init();
                     c[in] = mmb_i8_wmma(a0, b0[in], z);
                 }
 #pragma unroll
@@ -5811,7 +5824,7 @@ __global__ void mmb_iq4nl_exact_gemm_kernel(
                 for (int in = 0; in < TN; ++in) {
 #pragma unroll
                     for (int e = 0; e < 8; ++e) {
-                        acc[im][in][e] = fmaf((float) c[in][e] * dA[e], dBv[in], acc[im][in][e]);
+                        acc[im][in][e] = fmaf(mmb_i8_acc_f32(c[in][e]) * dA[e], dBv[in], acc[im][in][e]);
                     }
                 }
             }
@@ -5975,7 +5988,7 @@ __global__ void mmb_iq4nl_exact_glu_kernel(
 #pragma unroll
                 for (int in = 0; in < 4; ++in) {
                     const mmb_i8_frag_t b = mmb_i8_ld_frag(Bs + (w_n * 64 + in * 16 + l16) * LD + k_off + MMB_I8_FRAG_OFFSET(hi));
-                    mmb_i8_v8i z = {0, 0, 0, 0, 0, 0, 0, 0};
+                    mmb_i8_v8i z = mmb_i8_acc_init();
                     cg[in] = mmb_i8_wmma(ag, b, z);
                     cu[in] = mmb_i8_wmma(au, b, z);
                 }
@@ -6001,7 +6014,7 @@ __global__ void mmb_iq4nl_exact_glu_kernel(
                 for (int in = 0; in < 4; ++in) {
 #pragma unroll
                     for (int e = 0; e < 8; ++e) {
-                        acc_g[in][e] = fmaf((float) cg[in][e] * dg[e], dBv[in], acc_g[in][e]);
+                        acc_g[in][e] = fmaf(mmb_i8_acc_f32(cg[in][e]) * dg[e], dBv[in], acc_g[in][e]);
                     }
                 }
             }
@@ -6012,7 +6025,7 @@ __global__ void mmb_iq4nl_exact_glu_kernel(
                 for (int in = 0; in < 4; ++in) {
 #pragma unroll
                     for (int e = 0; e < 8; ++e) {
-                        acc_u[in][e] = fmaf((float) cu[in][e] * du[e], dBv[in], acc_u[in][e]);
+                        acc_u[in][e] = fmaf(mmb_i8_acc_f32(cu[in][e]) * du[e], dBv[in], acc_u[in][e]);
                     }
                 }
             }
@@ -6225,7 +6238,7 @@ __global__ void mmb_q50_exact_gemm_kernel(
                 mmb_i8_v8i c[TN];
 #pragma unroll
                 for (int in = 0; in < TN; ++in) {
-                    mmb_i8_v8i z = {0, 0, 0, 0, 0, 0, 0, 0};
+                    mmb_i8_v8i z = mmb_i8_acc_init();
                     c[in] = mmb_i8_wmma(a0, b0[in], z);
                 }
 #pragma unroll
@@ -6238,7 +6251,7 @@ __global__ void mmb_q50_exact_gemm_kernel(
                 for (int in = 0; in < TN; ++in) {
 #pragma unroll
                     for (int e = 0; e < 8; ++e) {
-                        acc[im][in][e] = fmaf((float) c[in][e] * dA[e], dBv[in], acc[im][in][e]);
+                        acc[im][in][e] = fmaf(mmb_i8_acc_f32(c[in][e]) * dA[e], dBv[in], acc[im][in][e]);
                     }
                 }
             }
@@ -6399,7 +6412,7 @@ __global__ void mmb_q50_exact_glu_kernel(
 #pragma unroll
                 for (int in = 0; in < 4; ++in) {
                     const mmb_i8_frag_t b = mmb_i8_ld_frag(Bs + (w_n * 64 + in * 16 + l16) * LD + k_off + MMB_I8_FRAG_OFFSET(hi));
-                    mmb_i8_v8i z = {0, 0, 0, 0, 0, 0, 0, 0};
+                    mmb_i8_v8i z = mmb_i8_acc_init();
                     cg[in] = mmb_i8_wmma(ag, b, z);
                     cu[in] = mmb_i8_wmma(au, b, z);
                 }
@@ -6425,7 +6438,7 @@ __global__ void mmb_q50_exact_glu_kernel(
                 for (int in = 0; in < 4; ++in) {
 #pragma unroll
                     for (int e = 0; e < 8; ++e) {
-                        acc_g[in][e] = fmaf((float) cg[in][e] * dg[e], dBv[in], acc_g[in][e]);
+                        acc_g[in][e] = fmaf(mmb_i8_acc_f32(cg[in][e]) * dg[e], dBv[in], acc_g[in][e]);
                     }
                 }
             }
@@ -6436,7 +6449,7 @@ __global__ void mmb_q50_exact_glu_kernel(
                 for (int in = 0; in < 4; ++in) {
 #pragma unroll
                     for (int e = 0; e < 8; ++e) {
-                        acc_u[in][e] = fmaf((float) cu[in][e] * du[e], dBv[in], acc_u[in][e]);
+                        acc_u[in][e] = fmaf(mmb_i8_acc_f32(cu[in][e]) * du[e], dBv[in], acc_u[in][e]);
                     }
                 }
             }
@@ -6648,7 +6661,7 @@ __global__ void mmb_iq3s_exact_gemm_kernel(
                 mmb_i8_v8i c[TN];
 #pragma unroll
                 for (int in = 0; in < TN; ++in) {
-                    mmb_i8_v8i z = {0, 0, 0, 0, 0, 0, 0, 0};
+                    mmb_i8_v8i z = mmb_i8_acc_init();
                     c[in] = mmb_i8_wmma(a0, b0[in], z);
                 }
 #pragma unroll
@@ -6661,7 +6674,7 @@ __global__ void mmb_iq3s_exact_gemm_kernel(
                 for (int in = 0; in < TN; ++in) {
 #pragma unroll
                     for (int e = 0; e < 8; ++e) {
-                        acc[im][in][e] = fmaf((float) c[in][e] * dA[e], dBv[in], acc[im][in][e]);
+                        acc[im][in][e] = fmaf(mmb_i8_acc_f32(c[in][e]) * dA[e], dBv[in], acc[im][in][e]);
                     }
                 }
             }
@@ -6797,7 +6810,7 @@ __global__ void mmb_iq3s_exact_glu_kernel(
 #pragma unroll
                 for (int in = 0; in < 4; ++in) {
                     const mmb_i8_frag_t b = mmb_i8_ld_frag(Bs + (w_n * 64 + in * 16 + l16) * LD + k_off + MMB_I8_FRAG_OFFSET(hi));
-                    mmb_i8_v8i z = {0, 0, 0, 0, 0, 0, 0, 0};
+                    mmb_i8_v8i z = mmb_i8_acc_init();
                     cg[in] = mmb_i8_wmma(ag, b, z);
                     cu[in] = mmb_i8_wmma(au, b, z);
                 }
@@ -6823,7 +6836,7 @@ __global__ void mmb_iq3s_exact_glu_kernel(
                 for (int in = 0; in < 4; ++in) {
 #pragma unroll
                     for (int e = 0; e < 8; ++e) {
-                        acc_g[in][e] = fmaf((float) cg[in][e] * dg[e], dBv[in], acc_g[in][e]);
+                        acc_g[in][e] = fmaf(mmb_i8_acc_f32(cg[in][e]) * dg[e], dBv[in], acc_g[in][e]);
                     }
                 }
             }
@@ -6834,7 +6847,7 @@ __global__ void mmb_iq3s_exact_glu_kernel(
                 for (int in = 0; in < 4; ++in) {
 #pragma unroll
                     for (int e = 0; e < 8; ++e) {
-                        acc_u[in][e] = fmaf((float) cu[in][e] * du[e], dBv[in], acc_u[in][e]);
+                        acc_u[in][e] = fmaf(mmb_i8_acc_f32(cu[in][e]) * du[e], dBv[in], acc_u[in][e]);
                     }
                 }
             }
@@ -7120,7 +7133,7 @@ __global__ void mmb_routed_exact_gemm_kernel(
                 mmb_i8_v8i c[TN];
 #pragma unroll
                 for (int in = 0; in < TN; ++in) {
-                    mmb_i8_v8i z = {0, 0, 0, 0, 0, 0, 0, 0};
+                    mmb_i8_v8i z = mmb_i8_acc_init();
                     c[in] = mmb_i8_wmma(a0, b0[in], z);
                 }
 #pragma unroll
@@ -7133,7 +7146,7 @@ __global__ void mmb_routed_exact_gemm_kernel(
                 for (int in = 0; in < TN; ++in) {
 #pragma unroll
                     for (int e = 0; e < 8; ++e) {
-                        acc[im][in][e] = fmaf((float) c[in][e] * dA[e], dBv[in], acc[im][in][e]);
+                        acc[im][in][e] = fmaf(mmb_i8_acc_f32(c[in][e]) * dA[e], dBv[in], acc[im][in][e]);
                     }
                 }
             }
@@ -7349,7 +7362,7 @@ __global__ void mmb_routed_exact_glu_kernel(
 #pragma unroll
                 for (int in = 0; in < TN; ++in) {
                     const mmb_i8_frag_t b = mmb_i8_ld_frag(Bs + (w_n * WN_COLS + in * 16 + l16) * LD + k_off + MMB_I8_FRAG_OFFSET(hi));
-                    mmb_i8_v8i z = {0, 0, 0, 0, 0, 0, 0, 0};
+                    mmb_i8_v8i z = mmb_i8_acc_init();
                     cg[in] = mmb_i8_wmma(ag, b, z);
                     cu[in] = mmb_i8_wmma(au, b, z);
                 }
@@ -7374,7 +7387,7 @@ __global__ void mmb_routed_exact_glu_kernel(
                 for (int in = 0; in < TN; ++in) {
 #pragma unroll
                     for (int e = 0; e < 8; ++e) {
-                        acc_g[in][e] = fmaf((float) cg[in][e] * dg[e], dBv[in], acc_g[in][e]);
+                        acc_g[in][e] = fmaf(mmb_i8_acc_f32(cg[in][e]) * dg[e], dBv[in], acc_g[in][e]);
                     }
                 }
             }
@@ -7385,7 +7398,7 @@ __global__ void mmb_routed_exact_glu_kernel(
                 for (int in = 0; in < TN; ++in) {
 #pragma unroll
                     for (int e = 0; e < 8; ++e) {
-                        acc_u[in][e] = fmaf((float) cu[in][e] * du[e], dBv[in], acc_u[in][e]);
+                        acc_u[in][e] = fmaf(mmb_i8_acc_f32(cu[in][e]) * du[e], dBv[in], acc_u[in][e]);
                     }
                 }
             }

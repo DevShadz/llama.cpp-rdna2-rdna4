@@ -101,7 +101,8 @@ struct ggml_cuda_mmq_config {
 #if defined(AMD_MFMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
 #if defined(RDNA4)
         if (J >= 64 && J % 32 == 0 && I >= 32 && ((nthreads / 32) % 2 == 0) && I == (nthreads / 32) * 16 &&
-            type == GGML_TYPE_Q4_K) {
+            (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K ||
+             type == GGML_TYPE_Q8_0 || type == GGML_TYPE_IQ4_XS || type == GGML_TYPE_IQ4_NL)) {
             return 32;
         }
 #endif // defined(RDNA4)

@@ -2874,6 +2874,15 @@ struct mkqi_args {
 
 // Exact-integer IQ256 (IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS) non-GLU routed-expert INT8-WMMA kernel.
 // NW=8, NT=1 (128 rows/WG) for both J=32 and J=64 -> zero spill, <=128 VGPRs (2 WGs/CU).
+#if defined(AMD_WMMA_AVAILABLE) && defined(RDNA4)
+static __device__ __forceinline__ mkqi_v8i mkqi_acc_init() {
+    constexpr int b = 0x4B400000;
+    return mkqi_v8i{b, b, b, b, b, b, b, b};
+}
+static __device__ __forceinline__ float mkqi_acc_f32(const int x) {
+    return __int_as_float(x) - 12582912.0f;
+}
+#endif
 template <int QT, int J>
 __launch_bounds__(256, 2)
 static __global__ void mkqi_iq256_kernel(
@@ -3042,14 +3051,14 @@ static __global__ void mkqi_iq256_kernel(
                         for (int t = 0; t < NTJ; ++t) {
                             if (has_t[t]) {
                                 const mkqi_v2i B = *(const mkqi_v2i *) &ytile[16*t + l16][koff];
-                                mkqi_v8i iacc = {0, 0, 0, 0, 0, 0, 0, 0};
+                                mkqi_v8i iacc = mkqi_acc_init();
                                 iacc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, B, true, A, iacc, false);
                                 const float4 yd0 = *(const float4 *) &ydtile[ib][16*t + 8*h + 0];
                                 const float4 yd1 = *(const float4 *) &ydtile[ib][16*t + 8*h + 4];
                                 const float yda[8] = {yd0.x, yd0.y, yd0.z, yd0.w, yd1.x, yd1.y, yd1.z, yd1.w};
 #pragma unroll
                                 for (int e = 0; e < 8; ++e) {
-                                    acc[t][e] += ((float) iacc[e] * ws) * yda[e];
+                                    acc[t][e] += (mkqi_acc_f32(iacc[e]) * ws) * yda[e];
                                 }
                             }
                         }
@@ -3065,7 +3074,7 @@ static __global__ void mkqi_iq256_kernel(
                         if (has_t[t]) {
                             const mkqi_v2i B0 = *(const mkqi_v2i *) &ytile[16*t + l16][koff0];
                             const mkqi_v2i B1 = *(const mkqi_v2i *) &ytile[16*t + l16][koff1];
-                            mkqi_v8i iacc = {0, 0, 0, 0, 0, 0, 0, 0};
+                            mkqi_v8i iacc = mkqi_acc_init();
                             iacc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, B0, true, A0, iacc, false);
                             iacc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, B1, true, A1, iacc, false);
                             const float4 yd0 = *(const float4 *) &ydtile[ib][16*t + 8*h + 0];
@@ -3073,7 +3082,7 @@ static __global__ void mkqi_iq256_kernel(
                             const float yda[8] = {yd0.x, yd0.y, yd0.z, yd0.w, yd1.x, yd1.y, yd1.z, yd1.w};
 #pragma unroll
                             for (int e = 0; e < 8; ++e) {
-                                acc[t][e] += ((float) iacc[e] * ws) * yda[e];
+                                acc[t][e] += (mkqi_acc_f32(iacc[e]) * ws) * yda[e];
                             }
                         }
                     }
@@ -3282,14 +3291,14 @@ static __global__ void mkqi_iq256_glu_kernel(
                         for (int t = 0; t < NTJ; ++t) {
                             if (has_t[t]) {
                                 const mkqi_v2i B = *(const mkqi_v2i *) &sh.ytile[16*t + l16][koff];
-                                mkqi_v8i iacc = {0, 0, 0, 0, 0, 0, 0, 0};
+                                mkqi_v8i iacc = mkqi_acc_init();
                                 iacc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, B, true, A, iacc, false);
                                 const float4 yd0 = *(const float4 *) &ydtile[ib][16*t + 8*h + 0];
                                 const float4 yd1 = *(const float4 *) &ydtile[ib][16*t + 8*h + 4];
                                 const float yda[8] = {yd0.x, yd0.y, yd0.z, yd0.w, yd1.x, yd1.y, yd1.z, yd1.w};
 #pragma unroll
                                 for (int e = 0; e < 8; ++e) {
-                                    acc[t][e] += ((float) iacc[e] * ws) * yda[e];
+                                    acc[t][e] += (mkqi_acc_f32(iacc[e]) * ws) * yda[e];
                                 }
                             }
                         }
@@ -3305,7 +3314,7 @@ static __global__ void mkqi_iq256_glu_kernel(
                         if (has_t[t]) {
                             const mkqi_v2i B0 = *(const mkqi_v2i *) &sh.ytile[16*t + l16][koff0];
                             const mkqi_v2i B1 = *(const mkqi_v2i *) &sh.ytile[16*t + l16][koff1];
-                            mkqi_v8i iacc = {0, 0, 0, 0, 0, 0, 0, 0};
+                            mkqi_v8i iacc = mkqi_acc_init();
                             iacc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, B0, true, A0, iacc, false);
                             iacc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, B1, true, A1, iacc, false);
                             const float4 yd0 = *(const float4 *) &ydtile[ib][16*t + 8*h + 0];
@@ -3313,7 +3322,7 @@ static __global__ void mkqi_iq256_glu_kernel(
                             const float yda[8] = {yd0.x, yd0.y, yd0.z, yd0.w, yd1.x, yd1.y, yd1.z, yd1.w};
 #pragma unroll
                             for (int e = 0; e < 8; ++e) {
-                                acc[t][e] += ((float) iacc[e] * ws) * yda[e];
+                                acc[t][e] += (mkqi_acc_f32(iacc[e]) * ws) * yda[e];
                             }
                         }
                     }
@@ -3498,7 +3507,7 @@ static __global__ void mkqi_iq128_kernel(
                     if (has_t[t]) {
                         const mkqi_v2i B0 = *(const mkqi_v2i *) &ytile[16*t + l16][koff0];
                         const mkqi_v2i B1 = *(const mkqi_v2i *) &ytile[16*t + l16][koff1];
-                        mkqi_v8i iacc = {0, 0, 0, 0, 0, 0, 0, 0};
+                        mkqi_v8i iacc = mkqi_acc_init();
                         iacc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, B0, true, A0, iacc, false);
                         iacc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, B1, true, A1, iacc, false);
                         const float4 yd0 = *(const float4 *) &ydtile[ib][16*t + 8*h + 0];
@@ -3506,7 +3515,7 @@ static __global__ void mkqi_iq128_kernel(
                         const float yda[8] = {yd0.x, yd0.y, yd0.z, yd0.w, yd1.x, yd1.y, yd1.z, yd1.w};
 #pragma unroll
                         for (int e = 0; e < 8; ++e) {
-                            acc[t][e] += ((float) iacc[e] * ws) * yda[e];
+                            acc[t][e] += (mkqi_acc_f32(iacc[e]) * ws) * yda[e];
                         }
                     }
                 }
@@ -3684,7 +3693,7 @@ static __global__ void mkqi_iq128_glu_kernel(
                     if (has_t[t]) {
                         const mkqi_v2i B0 = *(const mkqi_v2i *) &sh.ytile[16*t + l16][koff0];
                         const mkqi_v2i B1 = *(const mkqi_v2i *) &sh.ytile[16*t + l16][koff1];
-                        mkqi_v8i iacc = {0, 0, 0, 0, 0, 0, 0, 0};
+                        mkqi_v8i iacc = mkqi_acc_init();
                         iacc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, B0, true, A0, iacc, false);
                         iacc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, B1, true, A1, iacc, false);
                         const float4 yd0 = *(const float4 *) &ydtile[ib][16*t + 8*h + 0];
@@ -3692,7 +3701,7 @@ static __global__ void mkqi_iq128_glu_kernel(
                         const float yda[8] = {yd0.x, yd0.y, yd0.z, yd0.w, yd1.x, yd1.y, yd1.z, yd1.w};
 #pragma unroll
                         for (int e = 0; e < 8; ++e) {
-                            acc[t][e] += ((float) iacc[e] * ws) * yda[e];
+                            acc[t][e] += (mkqi_acc_f32(iacc[e]) * ws) * yda[e];
                         }
                     }
                 }
@@ -4298,13 +4307,13 @@ static __global__ void mkqk_kernel(
                         if (has_t[t]) {
                             const mkqi_v2i B0 = *(const mkqi_v2i *) &ytile[16*t + l16][32*ib + 8*h];
                             const mkqi_v2i B1 = *(const mkqi_v2i *) &ytile[16*t + l16][32*ib + 16 + 8*h];
-                            mkqi_v8i iacc = {0, 0, 0, 0, 0, 0, 0, 0};
+                            mkqi_v8i iacc = mkqi_acc_init();
                             iacc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, B0, true, A0, iacc, false);
                             iacc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, B1, true, A1, iacc, false);
 #pragma unroll
                             for (int e = 0; e < 8; ++e) {
                                 const float2 dsB = ystile[ib][16*t + 8*h + e];
-                                const float cf = float(iacc[e]);
+                                const float cf = mkqi_acc_f32(iacc[e]);
                                 acc[t][e] += dmf.x*dsB.x*cf;
                                 acc[t][e] += dmf.y*dsB.y;
                             }
@@ -4335,12 +4344,12 @@ static __global__ void mkqk_kernel(
                     for (int t = 0; t < NTJ; ++t) {
                         if (has_t[t]) {
                             const mkqi_v2i B = *(const mkqi_v2i *) &ytile[16*t + l16][16*chunk + 8*h];
-                            mkqi_v8i iacc = {0, 0, 0, 0, 0, 0, 0, 0};
+                            mkqi_v8i iacc = mkqi_acc_init();
                             iacc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, B, true, A, iacc, false);
 #pragma unroll
                             for (int e = 0; e < 8; ++e) {
                                 const float db = ystile[s32][16*t + 8*h + e].x;
-                                acc[t][e] += ((float) iacc[e] * sx) * db;
+                                acc[t][e] += (mkqi_acc_f32(iacc[e]) * sx) * db;
                             }
                         }
                     }
@@ -4542,13 +4551,13 @@ static __global__ void mkqk_glu_kernel(
                         if (has_t[t]) {
                             const mkqi_v2i B0 = *(const mkqi_v2i *) &sh.ytile[16*t + l16][32*ib + 8*h];
                             const mkqi_v2i B1 = *(const mkqi_v2i *) &sh.ytile[16*t + l16][32*ib + 16 + 8*h];
-                            mkqi_v8i iacc = {0, 0, 0, 0, 0, 0, 0, 0};
+                            mkqi_v8i iacc = mkqi_acc_init();
                             iacc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, B0, true, A0, iacc, false);
                             iacc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, B1, true, A1, iacc, false);
 #pragma unroll
                             for (int e = 0; e < 8; ++e) {
                                 const float2 dsB = ystile[ib][16*t + 8*h + e];
-                                const float cf = float(iacc[e]);
+                                const float cf = mkqi_acc_f32(iacc[e]);
                                 acc[t][e] += dmf.x*dsB.x*cf;
                                 acc[t][e] += dmf.y*dsB.y;
                             }
@@ -4579,12 +4588,12 @@ static __global__ void mkqk_glu_kernel(
                     for (int t = 0; t < NTJ; ++t) {
                         if (has_t[t]) {
                             const mkqi_v2i B = *(const mkqi_v2i *) &sh.ytile[16*t + l16][16*chunk + 8*h];
-                            mkqi_v8i iacc = {0, 0, 0, 0, 0, 0, 0, 0};
+                            mkqi_v8i iacc = mkqi_acc_init();
                             iacc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, B, true, A, iacc, false);
 #pragma unroll
                             for (int e = 0; e < 8; ++e) {
                                 const float db = ystile[s32][16*t + 8*h + e].x;
-                                acc[t][e] += ((float) iacc[e] * sx) * db;
+                                acc[t][e] += (mkqi_acc_f32(iacc[e]) * sx) * db;
                             }
                         }
                     }
