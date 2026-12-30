@@ -811,7 +811,8 @@ static_assert(sizeof(block_iq4_xs) == 136, "lane-dot block_iq4_xs size");
 
 struct ggml_cuda_moe_lane_y {
     int   q[2][8];  // quantized values of the two 32-col blocks
-    int   s[2][2];  // sums of 16 values each (for K-quant offset terms)
+    int   s[2][2];  // sums of 16 values each (for Q6_K offset terms)
+    float ds[2];    // d * sum(qs) from block_q8_1.ds.y (for Q4_K/Q5_K offset terms)
     float d[2];
 };
 
@@ -836,7 +837,9 @@ static __device__ __forceinline__ void ggml_cuda_moe_lane_load_y(ggml_cuda_moe_l
         __builtin_memcpy(b, y + k[i], sizeof(b));
         const half2 ds = __builtin_bit_cast(half2, b[0]);
         r.d[i] = __half2float(__low2half(ds));
-        if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K) {
+        if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K) {
+            r.ds[i] = __half2float(__high2half(ds));
+        } else if constexpr (type == GGML_TYPE_Q6_K) {
 #pragma unroll
             for (int h = 0; h < 2; ++h) {
                 int s = 0;
@@ -898,8 +901,7 @@ struct ggml_cuda_moe_lane_kq_head {
         const uint32_t ma = up ? ((e >>  4) & 15) | ((m >>  2) & 48) :  m       & 63;
         const uint32_t mb = up ? ((e >> 12) & 15) | ((m >> 10) & 48) : (m >> 8) & 63;
         const float    f = (float) ((int) sa * a) * y.d[0] + (float) ((int) sb * b) * y.d[1];
-        const float    o = (float) ((int) ma * (y.s[0][0] + y.s[0][1])) * y.d[0] +
-                           (float) ((int) mb * (y.s[1][0] + y.s[1][1])) * y.d[1];
+        const float    o = (float) (int) ma * y.ds[0] + (float) (int) mb * y.ds[1];
         return __half2float(__low2half(dm)) * f - __half2float(__high2half(dm)) * o;
     }
 };
