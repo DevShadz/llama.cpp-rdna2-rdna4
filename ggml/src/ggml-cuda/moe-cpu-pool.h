@@ -74,12 +74,15 @@ struct moe_cpu_pool_fusion_args {
 // Map ggml_type <-> CPU-pool quant type tag.
 static inline moe_cpu_qtype moe_cpu_pool_qtype_from_ggml(ggml_type t) noexcept {
     switch (t) {
-        case GGML_TYPE_Q4_K:  return MOE_CPU_QTYPE_Q4_K;
-        case GGML_TYPE_Q6_K:  return MOE_CPU_QTYPE_Q6_K;
-        case GGML_TYPE_Q8_0:  return MOE_CPU_QTYPE_Q8_0;
-        case GGML_TYPE_IQ3_S: return MOE_CPU_QTYPE_IQ3_S;
-        case GGML_TYPE_IQ2_S: return MOE_CPU_QTYPE_IQ2_S;
-        default:              return MOE_CPU_QTYPE_UNSUPPORTED;
+        case GGML_TYPE_Q4_K:   return MOE_CPU_QTYPE_Q4_K;
+        case GGML_TYPE_Q6_K:   return MOE_CPU_QTYPE_Q6_K;
+        case GGML_TYPE_Q8_0:   return MOE_CPU_QTYPE_Q8_0;
+        case GGML_TYPE_IQ3_S:  return MOE_CPU_QTYPE_IQ3_S;
+        case GGML_TYPE_IQ2_S:  return MOE_CPU_QTYPE_IQ2_S;
+        case GGML_TYPE_IQ4_XS: return MOE_CPU_QTYPE_IQ4_XS;
+        case GGML_TYPE_IQ4_NL: return MOE_CPU_QTYPE_IQ4_NL;
+        case GGML_TYPE_Q5_K:   return MOE_CPU_QTYPE_Q5_K;
+        default:               return MOE_CPU_QTYPE_UNSUPPORTED;
     }
 }
 

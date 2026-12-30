@@ -33,11 +33,14 @@ enum moe_cpu_qtype : int {
     MOE_CPU_QTYPE_Q8_0        = 3,
     MOE_CPU_QTYPE_IQ3_S       = 4,
     MOE_CPU_QTYPE_IQ2_S       = 5,
+    MOE_CPU_QTYPE_IQ4_XS      = 6,
+    MOE_CPU_QTYPE_IQ4_NL      = 7,
+    MOE_CPU_QTYPE_Q5_K        = 8,
 };
 
 enum moe_cpu_pool_mode : int {
-    MOE_CPU_POOL_AUTO  = 0,  // Active on overflow when hit_rate < 99% and commit headroom OK
-    MOE_CPU_POOL_OFF   = 1,  // default (unset) and MOE_CPU_MISS_POOL=0: opt-in feature off (zero overhead)
+    MOE_CPU_POOL_AUTO  = 0,  // default (unset): active on overflow when hit_rate < 99% and commit headroom OK
+    MOE_CPU_POOL_OFF   = 1,  // explicit kill switch MOE_CPU_MISS_POOL=0 (zero overhead)
     MOE_CPU_POOL_FORCE = 2,  // MOE_CPU_MISS_POOL=1: force ON on overflow (still dormant at 100% VRAM)
 };
 
@@ -50,10 +53,10 @@ enum moe_cpu_pool_inject_fault : int {
     MOE_CPU_INJECT_OVERFLOW = 3,  // publish_kernel forces status 4 (overflow, n_jobs = 0) on first non-empty request
 };
 
-// Fixed per-device mapped doorbell control page geometry: strictly < 64 KiB (57.0 KiB total).
+// Fixed per-device mapped doorbell control page geometry (~88.6 KiB total; holds 8 experts at nrows_x=2048).
 static constexpr uint32_t MOE_CPU_POOL_MAX_JOBS       = 16u;
 static constexpr uint32_t MOE_CPU_POOL_X_BUF_BYTES    = 24576u;  // 24 KiB (682 block_q8_1)
-static constexpr uint32_t MOE_CPU_POOL_OUT_BUF_FLOATS = 8192u;   // 32 KiB (8192 f32)
+static constexpr uint32_t MOE_CPU_POOL_OUT_BUF_FLOATS = 16384u;  // 64 KiB (16384 f32)
 static constexpr uint32_t MOE_CPU_POOL_Q8_1_BYTES     = 36u;     // sizeof(block_q8_1)
 static constexpr uint32_t MOE_CPU_POOL_QK8_1          = 32u;
 
@@ -277,6 +280,7 @@ struct moe_cpu_pool_thresholds {
     double fast_link_ratio        = 0.80;   // jump to pcie_frac=1.0 when link >= ratio * cpu_gbs
     double share_floor            = 0.10;   // lower clamp for hybrid PCIe share
     double share_ceiling          = 0.95;   // upper clamp for hybrid PCIe share
+    double slow_link_gbs          = 6.0;    // USB4 / slow link: batch=1 cold misses compute 100% on CPU (pcie_frac=0.0)
     int    batch_dma_max_rows     = 4;      // never drop CPU on wide batches
 };
 
@@ -378,7 +382,8 @@ static inline double moe_cpu_pool_clamp01(double v) noexcept {
 
 static inline bool moe_cpu_pool_qtype_supported(moe_cpu_qtype qt) noexcept {
     return qt == MOE_CPU_QTYPE_Q4_K || qt == MOE_CPU_QTYPE_Q6_K || qt == MOE_CPU_QTYPE_Q8_0 ||
-           qt == MOE_CPU_QTYPE_IQ3_S || qt == MOE_CPU_QTYPE_IQ2_S;
+           qt == MOE_CPU_QTYPE_IQ3_S || qt == MOE_CPU_QTYPE_IQ2_S ||
+           qt == MOE_CPU_QTYPE_IQ4_XS || qt == MOE_CPU_QTYPE_IQ4_NL || qt == MOE_CPU_QTYPE_Q5_K;
 }
 
 // Default thread count policy: max(1, cores - 1), capped at 12 in auto mode so hybrid/high-core
@@ -404,7 +409,7 @@ static inline moe_cpu_pool_config moe_cpu_pool_parse_config(
         const char * env_devremap = nullptr,
         const char * env_inject_fault = nullptr) noexcept {
     moe_cpu_pool_config cfg{};
-    cfg.mode     = MOE_CPU_POOL_OFF;
+    cfg.mode     = MOE_CPU_POOL_AUTO;
     cfg.threads  = moe_cpu_pool_default_threads(detected_cores);
     cfg.l2_only  = true;
     cfg.devremap = true;
@@ -626,6 +631,19 @@ static inline moe_cpu_pool_activation_plan moe_cpu_pool_plan_activation(
         return p;
     }
 
+    // 7. In AUTO mode (without explicit pcie_frac), only auto-activate on slow links (e.g. USB4 < slow_link_gbs).
+    // Fast internal PCIe prefers DMA unless explicitly enabled via MOE_CPU_MISS_POOL=1 or MOE_CPU_MISS_POOL_PCIE_FRAC.
+    if (in.cfg.mode == MOE_CPU_POOL_AUTO && !in.cfg.pcie_frac_explicit &&
+        !(in.link_gbs > 0.0 && in.link_gbs < in.thr.slow_link_gbs)) {
+        p.dormant           = true;
+        p.enabled           = false;
+        p.self_calibrate    = false;
+        p.initial_pcie_frac = 1.0;
+        p.worker_threads    = 0;
+        p.reason            = "fast link (>= slow_link_gbs): DMA preferred in auto mode";
+        return p;
+    }
+
     // Active overflow plan.
     p.dormant        = false;
     p.worker_threads = in.cfg.threads > 0 ? in.cfg.threads : 1;
@@ -645,6 +663,12 @@ static inline moe_cpu_pool_activation_plan moe_cpu_pool_plan_activation(
 
     p.enabled        = true;
     p.self_calibrate = true;
+    if (in.link_gbs > 0.0 && in.link_gbs < in.thr.slow_link_gbs) {
+        // USB4 / slow link batch=1 miss rule: never sync-DMA cold experts over a slow link when CPU computes faster.
+        p.initial_pcie_frac = 0.0;
+        p.reason = "slow-link batch=1 CPU-miss mode (pcie_frac=0.0)";
+        return p;
+    }
     if (in.link_gbs > 0.0) {
         const double r_est = (in.cpu_bench_gbs > 0.0)
             ? in.cpu_bench_gbs
@@ -782,7 +806,9 @@ public:
             return prev < 1.0 ? 1.0 : -1.0;
         }
 
-        const double next_frac = moe_cpu_pool_pcie_share(link_gbs_, cpu_gbs, thr_.share_floor, thr_.share_ceiling);
+        const double next_frac = (link_gbs_ < thr_.slow_link_gbs)
+            ? 0.0
+            : moe_cpu_pool_pcie_share(link_gbs_, cpu_gbs, thr_.share_floor, thr_.share_ceiling);
         if (std::fabs(next_frac - prev) >= 0.095) {
             cur_pcie_frac_ = next_frac;
             return next_frac;
@@ -1330,8 +1356,8 @@ struct moe_cpu_pool_oracle_decision {
 };
 
 static inline double cpu_oracle_clamp_cand_frac(double f) noexcept {
-    if (!(f >= 0.10)) {
-        return 0.10;
+    if (!(f >= 0.0)) {
+        return 0.0;
     }
     return f > 0.90 ? 0.90 : f;
 }

@@ -136,9 +136,10 @@ static __global__ void mul_mat_vec_q_moe(
     // same stream so GPU stream ordering guarantees coherence). Healthy passes (flag == 0) return
     // immediately. Only the CPU-miss-pool qtypes can ever receive a non-null flag, so every other
     // type compiles the fallback branch out completely (zero extra code for those instantiations).
-    constexpr bool kCpuPoolType = type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q6_K ||
-                                  type == GGML_TYPE_Q8_0 || type == GGML_TYPE_IQ3_S ||
-                                  type == GGML_TYPE_IQ2_S;
+    constexpr bool kCpuPoolType = type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K ||
+                                  type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q8_0 ||
+                                  type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ2_S ||
+                                  type == GGML_TYPE_IQ4_XS || type == GGML_TYPE_IQ4_NL;
     bool fb_active = false;
     if constexpr (kCpuPoolType) {
         if (cpu_fb_flag != nullptr) {
@@ -2642,15 +2643,16 @@ void mul_mat_vec_q_moe_launch(
             launch(rpb_c, std::false_type{});
         }
     };
-    // CPU-miss expert pool (Q4_K, Q6_K, Q8_0, IQ3_S, IQ2_S): when active on this overflow table, bracket
+    // CPU-miss expert pool (Q4_K, Q5_K, Q6_K, Q8_0, IQ3_S, IQ2_S, IQ4_XS, IQ4_NL): when active on this overflow table, bracket
     // mul_mat_vec_q_moe with the 1-block mapped-memory publish and wait-and-accumulate kernels so
     // host AVX2/scalar workers compute CPU-delegated misses concurrently with GPU VRAM-hit experts.
     moe_cpu_pool_launch_ctx cpu_lctx{};
     const int32_t * cpu_fb_up_ids   = nullptr;
     const int32_t * cpu_fb_gate_ids = nullptr;
-    if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q8_0 ||
-                  type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ2_S) {
-        if (moe_cpu_pool_any_active() && moe_cache_enabled()) {
+    if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K ||
+                  type == GGML_TYPE_Q8_0 || type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ2_S ||
+                  type == GGML_TYPE_IQ4_XS || type == GGML_TYPE_IQ4_NL) {
+        if (ncols_dst <= 4u && moe_cpu_pool_any_active() && moe_cache_enabled()) {
             const bool expect_glu = (fusion.gate != nullptr);
             const bool unsupported_glu_mod = expect_glu &&
                 (fusion.x_bias != nullptr || fusion.gate_bias != nullptr ||
@@ -2720,8 +2722,9 @@ void mul_mat_vec_q_moe_launch(
         default: launch_rpb(std::integral_constant<int, 2>{});  break;
     }
 
-    if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q8_0 ||
-                  type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ2_S) {
+    if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K ||
+                  type == GGML_TYPE_Q8_0 || type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ2_S ||
+                  type == GGML_TYPE_IQ4_XS || type == GGML_TYPE_IQ4_NL) {
         if (cpu_lctx.active) {
             moe_cpu_pool_fusion_args cpu_fargs{};
             cpu_fargs.glu_q8                = fusion.glu_q8;

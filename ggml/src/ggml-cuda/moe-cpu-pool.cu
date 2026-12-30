@@ -83,13 +83,13 @@ struct alignas(64) moe_cpu_doorbell_page {
     // Job descriptors (512 B)
     moe_cpu_doorbell_job jobs[MOE_CPU_POOL_MAX_JOBS];
 
-    // Packed Q8_1 activations (24 KiB) + F32 CPU outputs (32 KiB)
+    // Packed Q8_1 activations (24 KiB) + F32 CPU outputs (64 KiB; fits 8 experts at nrows_x=2048)
     uint8_t x_buf[MOE_CPU_POOL_X_BUF_BYTES];
     float   out_buf[MOE_CPU_POOL_OUT_BUF_FLOATS];
 };
 
-static_assert(sizeof(moe_cpu_doorbell_page) == 57984u, "unexpected doorbell page size");
-static_assert(sizeof(moe_cpu_doorbell_page) < 65536u,  "doorbell page must stay strictly < 64 KiB");
+static_assert(sizeof(moe_cpu_doorbell_page) == 90752u,  "unexpected doorbell page size");
+static_assert(sizeof(moe_cpu_doorbell_page) < 131072u, "doorbell page must stay strictly < 128 KiB");
 
 // =================================================================================================
 // Device Kernels: 1-Block Publish & 1-Block Wait-and-Accumulate (HIP-Graph Capturable)
@@ -265,6 +265,12 @@ static __global__ void moe_cpu_pool_publish_kernel(
             if (fault) {
                 page->gpu_overflows = page->gpu_overflows + 1u;
                 page->status        = fault_code;
+                page->_pad1[0]      = nj;
+                page->_pad1[1]      = cap;
+                page->_pad1[2]      = out_o;
+                page->_pad1[3]      = nrows_x;
+                page->_pad1[4]      = n_tok;
+                page->_pad1[5]      = n_used;
                 page->fallback_needed = 1u;
                 __threadfence_system();
                 moe_cpu_dev_store_release_sys(&page->failed_flag, 1u);
@@ -935,6 +941,7 @@ static void fault_stream_slot(moe_cpu_dev_state & st, int dev, int si, bool only
     bool     first    = false;
     bool     had_page = false;
     uint32_t st_status = 0u, st_to = 0u, st_ov = 0u;
+    uint32_t st_d0 = 0u, st_d1 = 0u, st_d2 = 0u, st_d3 = 0u, st_d4 = 0u, st_d5 = 0u;
     {
         std::lock_guard<std::mutex> lk(st.mu);
         moe_cpu_stream_slot & slot = st.slots[si];
@@ -955,6 +962,12 @@ static void fault_stream_slot(moe_cpu_dev_state & st, int dev, int si, bool only
             st_status = page->status;
             st_to     = page->gpu_timeouts;
             st_ov     = page->gpu_overflows;
+            st_d0     = page->_pad1[0];
+            st_d1     = page->_pad1[1];
+            st_d2     = page->_pad1[2];
+            st_d3     = page->_pad1[3];
+            st_d4     = page->_pad1[4];
+            st_d5     = page->_pad1[5];
         }
         slot.faulted.store(true, std::memory_order_release);
         first = true;
@@ -964,8 +977,8 @@ static void fault_stream_slot(moe_cpu_dev_state & st, int dev, int si, bool only
     }
     if (had_page) {
         GGML_LOG_ERROR("moe_cpu_pool: dev %d slot %d doorbell failed_flag=1 "
-                       "(status=%u timeouts=%u overflows=%u); isolating faulty stream slot\n",
-                       dev, si, st_status, st_to, st_ov);
+                       "(status=%u timeouts=%u overflows=%u nj=%u cap=%u out_o=%u nrows=%u n_tok=%u n_used=%u); isolating faulty stream slot\n",
+                       dev, si, st_status, st_to, st_ov, st_d0, st_d1, st_d2, st_d3, st_d4, st_d5);
     } else {
         GGML_LOG_ERROR("moe_cpu_pool: dev %d slot %d fault; isolating faulty stream slot\n", dev, si);
     }
@@ -2160,7 +2173,7 @@ moe_cpu_pool_launch_ctx moe_cpu_pool_publish(
 
     const moe_cpu_qtype qt = moe_cpu_pool_qtype_from_ggml(up_desc.wtype);
     if (!moe_cpu_pool_qtype_supported(qt) || (ncols_x % QK8_1) != 0u || nrows_x == 0u ||
-        n_used == 0u || n_tok == 0u) {
+        n_used == 0u || n_tok == 0u || n_tok > 4u) {
         return lctx;
     }
     const bool is_glu = expect_glu;

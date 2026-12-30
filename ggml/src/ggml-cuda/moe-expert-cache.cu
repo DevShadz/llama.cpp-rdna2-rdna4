@@ -1540,6 +1540,71 @@ int64_t                             g_dec_fuse_mixed  = 0;
 // sized from what is actually FREE at sizing time (after --fit, the compute reserve and the KV cache
 // have taken theirs) minus `g_reserve_mib`, so it cannot over-commit and `--fit` does not need to know
 int64_t                             g_reserve_mib     = 1024;
+int64_t                             g_reserve_mib_dev[GGML_CUDA_MAX_DEVICES] = {};
+bool                                g_reserve_explicit = false;
+bool                                g_reserve_dev_explicit[GGML_CUDA_MAX_DEVICES] = {};
+
+struct moe_dev_policy_t {
+    int     admit       = 2;
+    int64_t touch       = 2;
+    int64_t hysteresis  = 0;
+    int64_t period      = 32;
+    bool    initialized = false;
+};
+bool                                g_asym_policy     = true;
+double                              g_slow_link_gbs   = 6.0;
+bool                                g_admit_explicit  = false;
+bool                                g_touch_explicit  = false;
+bool                                g_period_explicit = false;
+int                                 g_admit_dev_ovr[GGML_CUDA_MAX_DEVICES]  = {};
+int64_t                             g_touch_dev_ovr[GGML_CUDA_MAX_DEVICES]  = {};
+int64_t                             g_hyst_dev_ovr[GGML_CUDA_MAX_DEVICES]   = {};
+int64_t                             g_period_dev_ovr[GGML_CUDA_MAX_DEVICES] = {};
+double                              g_dev_link_gbs[GGML_CUDA_MAX_DEVICES]   = {};
+moe_dev_policy_t                    g_dev_policy[GGML_CUDA_MAX_DEVICES];
+
+static int parse_env_csv_i64(const char * env, int64_t * dst, int max_n, int64_t min_v) {
+    if (env == nullptr || env[0] == '\0') {
+        return 0;
+    }
+    int count = 0;
+    const char * p = env;
+    while (*p != '\0' && count < max_n) {
+        while (*p == ' ' || *p == '\t' || *p == ',') { ++p; }
+        if (*p == '\0') { break; }
+        char * end = nullptr;
+        const long long v = strtoll(p, &end, 10);
+        if (end == p) { break; }
+        dst[count++] = v < min_v ? min_v : (int64_t) v;
+        p = end;
+        while (*p == ' ' || *p == '\t') { ++p; }
+        if (*p == ',') { ++p; }
+    }
+    return count;
+}
+
+static int64_t reserve_mib_for_device(int d) {
+    if (d < 0 || d >= GGML_CUDA_MAX_DEVICES) {
+        return g_reserve_mib;
+    }
+    if (g_reserve_dev_explicit[d]) {
+        return g_reserve_mib_dev[d];
+    }
+    return g_reserve_mib;
+}
+
+static moe_dev_policy_t dev_policy_for(int d) {
+    if (d >= 0 && d < GGML_CUDA_MAX_DEVICES && g_dev_policy[d].initialized) {
+        return g_dev_policy[d];
+    }
+    moe_dev_policy_t p;
+    p.admit       = g_admit;
+    p.touch       = g_touch;
+    p.hysteresis  = 0;
+    p.period      = g_period;
+    p.initialized = false;
+    return p;
+}
 // WIP r42 (TODO #42): extra reserve (bytes) for the post-prefill compute layout.  Set at the prefill ->
 // decode transition (llama_context), so the arena does not take the VRAM a later compute growth needs.
 // Device-global: the compute reserve is the same projection for every device, and the model's device
@@ -2495,7 +2560,11 @@ void parse_env() {
         }
     }
     g_decode_dedup = env_int("MOE_EXPERT_CACHE_DEDUP",  moe_cache_dedup_default  ? 1 : 0) != 0;
-    g_period      = env_int("MOE_EXPERT_CACHE_PERIOD",  32);
+    {
+        const char * ep = getenv("MOE_EXPERT_CACHE_PERIOD");
+        g_period_explicit = (ep != nullptr && ep[0] != '\0');
+        g_period = env_int("MOE_EXPERT_CACHE_PERIOD", 32);
+    }
     g_decay_per_call = env_int("MOE_EXPERT_CACHE_DECAY_PER_CALL", 1) != 0;
     g_fill        = env_int("MOE_EXPERT_CACHE_FILL",     1) != 0;
     // Phase 1b/3 cold transport: the per-op MoE consumer AND the cache-band gate+up+GLU / down-fold
@@ -2513,7 +2582,11 @@ void parse_env() {
     // Admission: `touch` (measured best at every arena size): a first-touch expert is served cold and
     // only a re-touch is admitted, so one-shot experts stop churning the arena - which raises `h` as
     // well as cutting transferred bytes.
-    g_admit = env_int("MOE_EXPERT_CACHE_ADMIT", 2);
+    {
+        const char * ea = getenv("MOE_EXPERT_CACHE_ADMIT");
+        g_admit_explicit = (ea != nullptr && ea[0] != '\0');
+        g_admit = env_int("MOE_EXPERT_CACHE_ADMIT", 2);
+    }
     // ON by default (2026-11-06, maintainer's decision): safe in every cell measured -- +7.5 % single-stream,
     // +1.8/-0.9/+0.3 % at npl 1/4/8 -- and `MOE_HOST_POOL_SINK=0` is the kill switch.
     g_pool_sink = env_int("MOE_HOST_POOL_SINK", 1) != 0;
@@ -2525,9 +2598,46 @@ void parse_env() {
     g_pool_sink_spare = env_int("MOE_HOST_POOL_SINK_SPARE", -1);
     g_pool_sink_spare_pct = env_int("MOE_HOST_POOL_SINK_SPARE_PCT", 4);
     g_pool_sink_spare_min = env_int("MOE_HOST_POOL_SINK_SPARE_MIN", 2);
-    g_touch = env_int("MOE_EXPERT_CACHE_TOUCH", 2);
+    {
+        const char * et = getenv("MOE_EXPERT_CACHE_TOUCH");
+        g_touch_explicit = (et != nullptr && et[0] != '\0');
+        g_touch = env_int("MOE_EXPERT_CACHE_TOUCH", 2);
+    }
     if (g_touch < 1) {
         g_touch = 1;
+    }
+    g_asym_policy = env_int("MOE_EXPERT_CACHE_ASYM", 1) != 0;
+    {
+        const char * esl = getenv("MOE_EXPERT_CACHE_SLOW_LINK_GBS");
+        if (esl != nullptr && esl[0] != '\0') {
+            const double v = atof(esl);
+            if (v > 0.0) { g_slow_link_gbs = v; }
+        }
+    }
+    for (int d = 0; d < GGML_CUDA_MAX_DEVICES; ++d) {
+        g_admit_dev_ovr[d]  = -1;
+        g_touch_dev_ovr[d]  = -1;
+        g_hyst_dev_ovr[d]   = -1;
+        g_period_dev_ovr[d] = -1;
+        g_reserve_mib_dev[d] = -1;
+        g_reserve_dev_explicit[d] = false;
+        g_dev_link_gbs[d] = 0.0;
+        g_dev_policy[d] = moe_dev_policy_t{};
+    }
+    {
+        int64_t tmp[GGML_CUDA_MAX_DEVICES] = {};
+        int n = parse_env_csv_i64(getenv("MOE_EXPERT_CACHE_ADMIT_DEV"), tmp, GGML_CUDA_MAX_DEVICES, 0);
+        if (n == 1) { for (int d = 0; d < GGML_CUDA_MAX_DEVICES; ++d) { g_admit_dev_ovr[d] = (int) tmp[0]; } }
+        else        { for (int d = 0; d < n; ++d) { g_admit_dev_ovr[d] = (int) tmp[d]; } }
+        n = parse_env_csv_i64(getenv("MOE_EXPERT_CACHE_TOUCH_DEV"), tmp, GGML_CUDA_MAX_DEVICES, 1);
+        if (n == 1) { for (int d = 0; d < GGML_CUDA_MAX_DEVICES; ++d) { g_touch_dev_ovr[d] = tmp[0]; } }
+        else        { for (int d = 0; d < n; ++d) { g_touch_dev_ovr[d] = tmp[d]; } }
+        n = parse_env_csv_i64(getenv("MOE_EXPERT_CACHE_HYSTERESIS_DEV"), tmp, GGML_CUDA_MAX_DEVICES, 0);
+        if (n == 1) { for (int d = 0; d < GGML_CUDA_MAX_DEVICES; ++d) { g_hyst_dev_ovr[d] = tmp[0]; } }
+        else        { for (int d = 0; d < n; ++d) { g_hyst_dev_ovr[d] = tmp[d]; } }
+        n = parse_env_csv_i64(getenv("MOE_EXPERT_CACHE_PERIOD_DEV"), tmp, GGML_CUDA_MAX_DEVICES, 1);
+        if (n == 1) { for (int d = 0; d < GGML_CUDA_MAX_DEVICES; ++d) { g_period_dev_ovr[d] = tmp[0]; } }
+        else        { for (int d = 0; d < n; ++d) { g_period_dev_ovr[d] = tmp[d]; } }
     }
     g_devremap_split_cold_share = env_int("MOE_DEVREMAP_SPLIT_COLD_SHARE", 1) != 0;
     g_devremap_split_cold_slots = env_int("MOE_DEVREMAP_SPLIT_COLD_SLOTS", 32);
@@ -2536,10 +2646,25 @@ void parse_env() {
     } else if (g_devremap_split_cold_slots > 64) {
         g_devremap_split_cold_slots = 64;
     }
-    // Fail-soft / --fit: the reserve kept for the compute reserve / KV growth.
-    g_reserve_mib      = env_int("MOE_EXPERT_CACHE_RESERVE_MIB", 1024);
-    if (g_reserve_mib < 0) {
-        g_reserve_mib = 0;
+    // Fail-soft / --fit: per-device reserve (comma-separated MOE_EXPERT_CACHE_RESERVE_MIB or auto Windows display guard).
+    {
+        int64_t tmp[GGML_CUDA_MAX_DEVICES] = {};
+        const char * er = getenv("MOE_EXPERT_CACHE_RESERVE_MIB");
+        const int n = parse_env_csv_i64(er, tmp, GGML_CUDA_MAX_DEVICES, 0);
+        if (n == 1) {
+            g_reserve_mib      = tmp[0];
+            g_reserve_explicit = true;
+        } else if (n > 1) {
+            g_reserve_mib      = tmp[0];
+            g_reserve_explicit = true;
+            for (int d = 0; d < n; ++d) {
+                g_reserve_mib_dev[d]      = tmp[d];
+                g_reserve_dev_explicit[d] = true;
+            }
+        } else {
+            g_reserve_mib      = 1024;
+            g_reserve_explicit = false;
+        }
     }
     // Auto floor (opt-in): below this total arena the fixed per-op cost outweighs the CPU bytes it
     // saves, so disable the cache and take the CPU expert path.  Default 0 (always arm) because a
@@ -2745,29 +2870,31 @@ static void halve_counts_locked(table_t & t) {
     }
 }
 
-// per routed id (the access paths): a halving every g_period ids; a no-op under MOE_EXPERT_CACHE_DECAY_PER_CALL,
+// per routed id (the access paths): a halving every policy.period ids; a no-op under MOE_EXPERT_CACHE_DECAY_PER_CALL,
 // where decay_call_locked decays
 void decay_locked(table_t & t) {
-    if (g_decay_per_call || t.clock - t.last_decay < g_period) {
+    const int64_t period = dev_policy_for(t.device).period;
+    if (g_decay_per_call || period <= 0 || t.clock - t.last_decay < period) {
         return;
     }
     halve_counts_locked(t);
-    t.last_decay = t.clock - (t.clock % g_period);
+    t.last_decay = t.clock - (t.clock % period);
 }
 
 // once per decode policy call, before its accesses: `step` = n_used (one token's routed ids) whatever the call's
-// width, so one halving every g_period / n_used calls.  At T = 1 that is the per-id clock's schedule; a verify call of
+// width, so one halving every policy.period / n_used calls.  At T = 1 that is the per-id clock's schedule; a verify call of
 // T tokens advances it as one token, so the window is T times longer in tokens than the per-id clock's.
 static void decay_call_locked(table_t & t, int64_t step) {
-    if (!g_decay_per_call || step <= 0) {
+    const int64_t period = dev_policy_for(t.device).period;
+    if (!g_decay_per_call || step <= 0 || period <= 0) {
         return;
     }
     t.dclock += step;
-    if (t.dclock - t.last_ddecay < g_period) {
+    if (t.dclock - t.last_ddecay < period) {
         return;
     }
     halve_counts_locked(t);
-    t.last_ddecay = t.dclock - (t.dclock % g_period);
+    t.last_ddecay = t.dclock - (t.dclock % period);
 }
 
 // ---- wip/host-expert-dio-cache Phase 2: the bounded pinned host tier (L2) -------------------------
@@ -4055,6 +4182,27 @@ static int64_t pool_ram_cap_locked() {
                 }
             }
         }
+        // Clamp against live Windows commit headroom (+256 MiB margin) so the auto L2 host pool
+        // cannot starve subsequent bounce/span ring allocations and latch g_pinned_off = true.
+        const int64_t commit_hm_mib = win32_commit_headroom_mib();
+        if (commit_hm_mib > 0) {
+            MEMORYSTATUSEX ms = {};
+            ms.dwLength = sizeof(ms);
+            if (GlobalMemoryStatusEx(&ms)) {
+                const uint64_t avail_commit = (uint64_t) ms.ullAvailPageFile;
+                const uint64_t margin_bytes = ((uint64_t) commit_hm_mib + 1024ull) << 20;
+                const int64_t  commit_cap   = avail_commit > margin_bytes
+                    ? (int64_t) (avail_commit - margin_bytes) : 1;
+                if (commit_cap > 0 && (g_pool_ram_cap <= 0 || commit_cap < g_pool_ram_cap)) {
+                    g_pool_ram_cap     = commit_cap;
+                    g_pool_ram_cap_src = 3;
+                    GGML_LOG_INFO("%s: Windows commit headroom cap: avail %lld MiB - (%lld + 1024) MiB margin = "
+                                  "%.1f MiB (MOE_HOST_POOL_COMMIT_HEADROOM_MIB)\n",
+                                  __func__, (long long) (avail_commit >> 20), (long long) commit_hm_mib,
+                                  (double) g_pool_ram_cap / (1024.0 * 1024.0));
+                }
+            }
+        }
 #endif
     }
     return g_pool_ram_cap;
@@ -4065,6 +4213,8 @@ static void pool_ram_cap_desc(char * out, size_t sz) {
         snprintf(out, sz, "MOE_HOST_POOL_WIN32_SHM_PCT %d %% of WDDM non-local reservation", g_pool_ram_cap_win32_pct);
     } else if (g_pool_ram_cap_src == 2) {
         snprintf(out, sz, "Windows WDDM fallback cap 30 %% of MemAvailable (MOE_HOST_POOL_WIN32_SHM_PCT)");
+    } else if (g_pool_ram_cap_src == 3) {
+        snprintf(out, sz, "Windows commit headroom cap (MOE_HOST_POOL_COMMIT_HEADROOM_MIB + 1024 MiB margin)");
     } else {
         snprintf(out, sz, "MOE_HOST_POOL_RAM_PCT %d %% of MemAvailable", g_pool_ram_pct);
     }
@@ -8975,7 +9125,8 @@ moe_cache_alias access_locked(table_t & t, int32_t expert, void * stream,
         }
         return false;
     };
-    const int admit = g_admit;
+    const moe_dev_policy_t pol = dev_policy_for(t.device);
+    const int admit = pol.admit;
     t.clock++;
     decay_locked(t);
 
@@ -9050,7 +9201,10 @@ moe_cache_alias access_locked(table_t & t, int32_t expert, void * stream,
                     reject = t.ghost[expert] <= t.count[victim];
                 } else if (admit == 2) {
                     // touch: a first-touch expert is served cold; admit from the Nth touch on.
-                    reject = t.ghost[expert] < g_touch;
+                    reject = t.ghost[expert] < pol.touch;
+                } else if (admit == 3) {
+                    // hysteresis (slow link / USB4): require both touch threshold and count margin over victim.
+                    reject = (t.ghost[expert] < pol.touch) || (t.ghost[expert] < t.count[victim] + pol.hysteresis);
                 }
             }
             // On split-sink tables, bypass cold rejection when a peer GPU already promoted `expert` from
@@ -11935,7 +12089,6 @@ void alloc_all_locked() {
         g_gtt_head_bytes += dev_head_bytes[d];
     }
 
-    const size_t reserve = (size_t) g_reserve_mib * 1024 * 1024;
     // the post-clamp budget each device settled on (the identity pre-pass spends it exactly, rounding
     // included, instead of holding back one arena unit per table)
     size_t budget_d[GGML_CUDA_MAX_DEVICES];
@@ -11954,6 +12107,7 @@ void alloc_all_locked() {
         if (dev_n_tables[d] == 0) {
             continue;
         }
+        const size_t reserve = (size_t) reserve_mib_for_device(d) * 1024 * 1024;
         size_t budget = budget_for_device(d);
         // wip/arena-steady-sizing: the PRE-clamp request.  `budget` below is clamped to the capacity for the
         // sizing itself, which makes an auto budget indistinguishable from an explicit one that happened to
@@ -12861,9 +13015,50 @@ void alloc_all_locked() {
             const double res_frac = (double) tot_s / (double) tot_e;
             const bool   discrete = !ggml_cuda_info().devices[d].integrated;
             double link_gbs = (double) ggml_cuda_device_h2d_gbps(d);
-            if (!(link_gbs > 0.0) && n_ovf > 0 && res_frac < 0.99 && discrete && !g_gtt_arena) {
+            if (!(link_gbs > 0.0) && res_frac < 0.99 && discrete && !g_gtt_arena) {
                 device_guard dg_link(d);
                 link_gbs = (double) ggml_cuda_device_h2d_fill_gbps(d, (size_t) 2 << 20);
+            }
+            g_dev_link_gbs[d] = link_gbs;
+            {
+                moe_dev_policy_t pol;
+                if (g_asym_policy && link_gbs > 0.0 && link_gbs < g_slow_link_gbs) {
+                    pol.admit      = 3;   // high-friction LFU + hysteresis over slow/USB4 link
+                    pol.touch      = 4;
+                    pol.hysteresis = 2;
+                    pol.period     = 64;
+                } else if (g_asym_policy && link_gbs >= g_slow_link_gbs) {
+                    pol.admit      = 2;   // fast-adapting touch LFRU over internal PCIe
+                    pol.touch      = 2;
+                    pol.hysteresis = 0;
+                    pol.period     = 24;
+                } else {
+                    pol.admit      = g_admit;
+                    pol.touch      = g_touch;
+                    pol.hysteresis = 0;
+                    pol.period     = g_period;
+                }
+                if (g_admit_explicit)  { pol.admit  = g_admit; }
+                if (g_touch_explicit)  { pol.touch  = g_touch; }
+                if (g_period_explicit) { pol.period = g_period; }
+                if (g_admit_dev_ovr[d]  >= 0) { pol.admit      = g_admit_dev_ovr[d]; }
+                if (g_touch_dev_ovr[d]  >= 0) { pol.touch      = g_touch_dev_ovr[d]; }
+                if (g_hyst_dev_ovr[d]   >= 0) { pol.hysteresis = g_hyst_dev_ovr[d]; }
+                if (g_period_dev_ovr[d] >= 1) { pol.period     = g_period_dev_ovr[d]; }
+                pol.initialized = true;
+                g_dev_policy[d] = pol;
+                if (res_frac < 0.99 || n_ovf > 0) {
+                    static const char * const pnames[] = { "always", "value", "touch", "hysteresis" };
+                    const char * link_cls = (link_gbs > 0.0 && link_gbs < g_slow_link_gbs) ? "slow/USB4"
+                                          : (link_gbs >= g_slow_link_gbs ? "fast/PCIe" : "unknown");
+                    GGML_LOG_INFO("moe_cache: dev %d policy: link=%.1f GB/s (%s) admit=%s touch=%lld "
+                                  "hyst=%lld period=%lld reserve=%lld MiB asym=%s\n",
+                                  d, link_gbs, link_cls,
+                                  pnames[pol.admit < 0 || pol.admit > 3 ? 0 : pol.admit],
+                                  (long long) pol.touch, (long long) pol.hysteresis,
+                                  (long long) pol.period, (long long) reserve_mib_for_device(d),
+                                  g_asym_policy ? "on" : "off");
+                }
             }
             const bool armed = moe_cpu_pool_configure_device(
                     d, n_ovf, res_frac, /*runtime_hit_rate=*/res_frac, /*runtime_accesses=*/0,
@@ -12884,7 +13079,13 @@ void alloc_all_locked() {
                     if (cudaMalloc((void **) &t.cpu_ids_dev, (size_t) cap * sizeof(int32_t)) == cudaSuccess) {
                         t.cpu_ids_cap = cap;
                         t.cpu_ids_host.assign((size_t) cap, -1);
-                        (void) cudaMemset(t.cpu_ids_dev, 0xFF, (size_t) cap * sizeof(int32_t));
+                        if (cudaMemcpy(t.cpu_ids_dev, t.cpu_ids_host.data(),
+                                       (size_t) cap * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) {
+                            (void) cudaGetLastError();
+                            (void) cudaFree(t.cpu_ids_dev);
+                            t.cpu_ids_dev = nullptr;
+                            t.cpu_ids_cap = 0;
+                        }
                         t.cpu_ids_dirty = false;
                     } else {
                         (void) cudaGetLastError();
@@ -12909,7 +13110,10 @@ static int cpu_pool_table_max_jobs_locked(const table_t & t, int64_t n_tok) {
         const size_t row_b = ggml_row_size(t.wtype, t.ne0);
         nrows_s = row_b > 0 ? (int64_t) (t.expert_bytes / row_b) : 0;
     }
-    const bool is_down = (t.sem.find("down") != std::string::npos);
+    if (ncols_s <= 0 || nrows_s <= 0) {
+        return 0;
+    }
+    const bool is_down = (t.sem.find("down") != std::string::npos || t.role.find("down") != std::string::npos);
     // Conservative `shared_x_across_slots = false`: `nchannels_y` is not known at partition time,
     // so bounding by `X_BUF_BYTES / x_row_bytes` guarantees planner_cap <= publisher_cap for ALL
     // `nchannels_y >= 1` (including broadcast MUL_MAT_ID with `nchannels_y > 1`).
@@ -12929,7 +13133,7 @@ static bool cpu_pool_partition_table_locked(
         int *                  n_cpu_misses_out) {
     *n_cpu_misses_out = 0;
     const int64_t n = n_used * n_tok;
-    if (n <= 0 || t.cpu_ids_dev == nullptr || t.cpu_ids_cap < n || t.identity || t.host == nullptr ||
+    if (n <= 0 || n_tok > 4 || t.cpu_ids_dev == nullptr || t.cpu_ids_cap < n || t.identity || t.host == nullptr ||
         t.n_slices != 0 || t.arena == nullptr || t.slots <= 0 || !moe_cpu_pool_device_active(t.device)) {
         return false;
     }
@@ -13464,8 +13668,9 @@ bool moe_cache_preflight(int device, size_t host_expert_bytes, size_t aux_reserv
     if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
         return true;   // fail-soft: keep the cache on
     }
-    const size_t reserve = (size_t) g_reserve_mib * 1024 * 1024 + aux_reserve_bytes;
-    const size_t avail   = free_b > reserve ? free_b - reserve : 0;
+    const int64_t dev_res_mib = reserve_mib_for_device(device);
+    const size_t  reserve     = (size_t) dev_res_mib * 1024 * 1024 + aux_reserve_bytes;
+    const size_t  avail       = free_b > reserve ? free_b - reserve : 0;
     int64_t floor_b = (int64_t) g_min_mib * 1024 * 1024;
     if (g_min_res_pct > 0 && host_expert_bytes > 0) {
         const int64_t res_b = (int64_t) host_expert_bytes * (int64_t) g_min_res_pct / 100;
@@ -13479,9 +13684,9 @@ bool moe_cache_preflight(int device, size_t host_expert_bytes, size_t aux_reserv
                       "-- a starved arena is slower than the CPU expert path.  Set MOE_EXPERT_CACHE_MIB=0 to "
                       "silence, or free VRAM / lower MOE_EXPERT_CACHE_RESERVE_MIB=%lld.\n",
                       __func__, device, (double) avail / (1024 * 1024), (double) free_b / (1024 * 1024),
-                      (double) g_reserve_mib, (double) aux_reserve_bytes / (1024 * 1024),
+                      (double) dev_res_mib, (double) aux_reserve_bytes / (1024 * 1024),
                       (double) floor_b / (1024 * 1024), (double) host_expert_bytes / (1024 * 1024),
-                      (long long) g_reserve_mib);
+                      (long long) dev_res_mib);
         {
             std::lock_guard<std::mutex> lock(g_mutex);
             g_enabled            = false;
@@ -13492,7 +13697,7 @@ bool moe_cache_preflight(int device, size_t host_expert_bytes, size_t aux_reserv
     GGML_LOG_INFO("%s: auto cache preflight: device %d projected arena %.1f MiB (free %.1f - reserve %.1f - "
                   "aux %.1f) >= floor %.1f MiB (host experts %.1f MiB); cache stays on\n",
                   __func__, device, (double) avail / (1024 * 1024), (double) free_b / (1024 * 1024),
-                  (double) g_reserve_mib, (double) aux_reserve_bytes / (1024 * 1024),
+                  (double) dev_res_mib, (double) aux_reserve_bytes / (1024 * 1024),
                   (double) floor_b / (1024 * 1024), (double) host_expert_bytes / (1024 * 1024));
     return true;
 }
@@ -23096,7 +23301,7 @@ bool moe_cache_remap_dev(const ggml_tensor * weight, const ggml_tensor * weight_
     }
     const int64_t n_used = ids->ne[0];
     const int64_t n_tok  = ids->ne[1];
-    if (n_used <= 0 || n_tok <= 0 || n_tok > MOE_EXPERT_CACHE_MAX_TOK ||
+    if (n_used <= 0 || n_tok <= 0 || n_tok > moe_cache_max_tok_dev(device) ||
         ids->nb[0] != sizeof(int32_t) || ids->nb[1] % sizeof(int32_t) != 0) {
         return false;
     }
@@ -23265,7 +23470,12 @@ bool moe_cache_remap_dev(const ggml_tensor * weight, const ggml_tensor * weight_
         jobs.cpu_pcie_q16[j] = 65536u;
         jobs.cpu_is_pool[j]  = 0;
         cpu_kernel_wrote[j]  = false;
-        if (cpu_capture_on && u.cpu_ids_dev != nullptr && u.cpu_ids_cap >= n &&
+        if (n_tok > 4) {
+            if (u.cpu_ids_dev != nullptr && u.cpu_ids_dirty) {
+                (void) cudaMemsetAsync(u.cpu_ids_dev, 0xFF, (size_t) u.cpu_ids_cap * sizeof(int32_t), s);
+                u.cpu_ids_dirty = false;
+            }
+        } else if (cpu_capture_on && u.cpu_ids_dev != nullptr && u.cpu_ids_cap >= n &&
             moe_cpu_pool_device_active(u.device) && table_gpu_cold_ready_locked(u) &&
             !u.identity && u.host != nullptr && u.n_slices == 0 && u.slots > 0) {
             const moe_cpu_qtype qt = moe_cpu_pool_qtype_from_ggml(u.wtype);
@@ -25039,9 +25249,10 @@ static void report_locked() {
                   (long long) g_dec_fuse[1][1], (long long) g_dec_fuse[1][0],
                   (long long) g_dec_fuse_mixed);
     if (g_cold_uva) {
-        static const char * const admit_names[] = { "always", "value", "touch" };
-        GGML_LOG_INFO("%s: cold admission=%s, admission-rejected (served cold)=%lld\n",
-                      __func__, admit_names[g_admit < 0 || g_admit > 2 ? 0 : g_admit], (long long) g_cold_admits);
+        static const char * const admit_names[] = { "always", "value", "touch", "hysteresis" };
+        GGML_LOG_INFO("%s: cold admission=%s (asym=%s), admission-rejected (served cold)=%lld\n",
+                      __func__, admit_names[g_admit < 0 || g_admit > 3 ? 0 : g_admit],
+                      g_asym_policy ? "on" : "off", (long long) g_cold_admits);
     }
     GGML_LOG_INFO("%s: L1 sizing=%s (applied=%d layers=%d min/med/max=%d/%d/%d identity=%d "
                   "promote_id=%s promoted=%d loss=%.4fpp prior=%.2f%%->%.2f%%) "
