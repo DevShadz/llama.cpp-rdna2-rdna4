@@ -280,7 +280,7 @@ struct moe_cpu_pool_thresholds {
     double fast_link_ratio        = 0.80;   // jump to pcie_frac=1.0 when link >= ratio * cpu_gbs
     double share_floor            = 0.10;   // lower clamp for hybrid PCIe share
     double share_ceiling          = 0.95;   // upper clamp for hybrid PCIe share
-    double slow_link_gbs          = 6.0;    // USB4 / slow link: batch=1 cold misses compute 100% on CPU (pcie_frac=0.0)
+    double slow_link_gbs          = 4.5;    // USB4 / slow link: batch=1 cold misses compute 100% on CPU (pcie_frac=0.0)
     int    batch_dma_max_rows     = 4;      // never drop CPU on wide batches
 };
 

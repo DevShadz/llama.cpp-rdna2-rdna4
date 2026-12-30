@@ -1551,7 +1551,7 @@ struct moe_dev_policy_t {
     bool    initialized = false;
 };
 bool                                g_asym_policy     = true;
-double                              g_slow_link_gbs   = 6.0;
+double                              g_slow_link_gbs   = 4.5;
 bool                                g_admit_explicit  = false;
 bool                                g_touch_explicit  = false;
 bool                                g_period_explicit = false;

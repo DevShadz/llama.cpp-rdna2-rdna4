@@ -47,10 +47,10 @@
 #    endif
 #    include <immintrin.h>
 #    define MOE_CPU_POOL_COMPILED_AVX2 1
-#    if defined(__AVX2__) && defined(__FMA__)
+#    if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
 #      define MOE_CPU_POOL_AVX2_TARGET
 #    else
-#      define MOE_CPU_POOL_AVX2_TARGET __attribute__((target("avx2,fma")))
+#      define MOE_CPU_POOL_AVX2_TARGET __attribute__((target("avx2,fma,f16c")))
 #    endif
 #  elif defined(_MSC_VER) && !defined(__clang__) && (defined(_M_X64) || defined(_M_IX86))
 #    include <intrin.h>
@@ -145,6 +145,15 @@ static constexpr int8_t moe_cpu_kvalues_iq4nl[16] = {
     -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
 };
 
+// Non-negative split LUTs for exact 256-bit maddubs_epi16: pos[i] - neg[i] == kvalues_iq4nl[i].
+// Mutually exclusive entries keep both maddubs results and their difference strictly inside int16.
+static constexpr uint8_t moe_cpu_kvalues_iq4nl_pos[16] = {
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 13, 25, 38, 53, 69, 89, 113
+};
+static constexpr uint8_t moe_cpu_kvalues_iq4nl_neg[16] = {
+    127, 104, 83, 65, 49, 35, 22, 10, 0, 0, 0, 0, 0, 0, 0, 0
+};
+
 // GLU op enum values matching ggml_glu_op in ggml.h (mapped in moe-cpu-pool.cu).
 enum moe_cpu_glu_op : int {
     MOE_CPU_GLU_NONE         = -1,
@@ -212,7 +221,8 @@ static inline bool moe_cpu_host_has_avx2_fma() noexcept {
         const bool osxsave = (info[2] & (1 << 27)) != 0;
         const bool avx     = (info[2] & (1 << 28)) != 0;
         const bool fma     = (info[2] & (1 << 12)) != 0;
-        if (!osxsave || !avx || !fma) {
+        const bool f16c    = (info[2] & (1 << 29)) != 0;
+        if (!osxsave || !avx || !fma || !f16c) {
             return false;
         }
 #    if defined(__clang__)
@@ -238,7 +248,8 @@ static inline bool moe_cpu_host_has_avx2_fma() noexcept {
         const bool osxsave = (ecx & (1u << 27)) != 0u;
         const bool avx     = (ecx & (1u << 28)) != 0u;
         const bool fma     = (ecx & (1u << 12)) != 0u;
-        if (!osxsave || !avx || !fma) {
+        const bool f16c    = (ecx & (1u << 29)) != 0u;
+        if (!osxsave || !avx || !fma || !f16c) {
             return false;
         }
         unsigned int xcr0_lo = 0, xcr0_hi = 0;
@@ -1031,6 +1042,11 @@ static inline float moe_cpu_vec_dot_iq2_s_q8_1_scalar(
 #if MOE_CPU_POOL_COMPILED_AVX2
 
 MOE_CPU_POOL_AVX2_TARGET
+static inline float moe_cpu_f16_to_f32_f16c(uint16_t h) noexcept {
+    return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int) h)));
+}
+
+MOE_CPU_POOL_AVX2_TARGET
 static inline int32_t moe_cpu_hsum_epi32_128(__m128i v) noexcept {
     const __m128i shuf = _mm_shuffle_epi32(v, _MM_SHUFFLE(2, 3, 0, 1));
     const __m128i s1   = _mm_add_epi32(v, shuf);
@@ -1064,8 +1080,8 @@ static inline float moe_cpu_vec_dot_q8_0_q8_1_avx2(
         if (i + 4 < nb) {
             _mm_prefetch((const char *) (xp + 4 * sizeof(moe_cpu_block_q8_0)), _MM_HINT_T0);
         }
-        const float dw = moe_cpu_f16_to_f32(moe_cpu_ld16(xp));
-        const float da = moe_cpu_f16_to_f32(moe_cpu_ld16(yp));
+        const float dw = moe_cpu_f16_to_f32_f16c(moe_cpu_ld16(xp));
+        const float da = moe_cpu_f16_to_f32_f16c(moe_cpu_ld16(yp));
 
         const __m128i xlo8 = _mm_loadu_si128((const __m128i *) (xp + 2));
         const __m128i xhi8 = _mm_loadu_si128((const __m128i *) (xp + 18));
@@ -1109,8 +1125,8 @@ static inline float moe_cpu_vec_dot_q4_K_q8_1_avx2(
             _mm_prefetch((const char *) (xp + 2 * sizeof(moe_cpu_block_q4_K)), _MM_HINT_T0);
             _mm_prefetch((const char *) (xp + 2 * sizeof(moe_cpu_block_q4_K) + 64), _MM_HINT_T0);
         }
-        const float dw    = moe_cpu_f16_to_f32(moe_cpu_ld16(xp + 0));
-        const float dminw = moe_cpu_f16_to_f32(moe_cpu_ld16(xp + 2));
+        const float dw    = moe_cpu_f16_to_f32_f16c(moe_cpu_ld16(xp + 0));
+        const float dminw = moe_cpu_f16_to_f32_f16c(moe_cpu_ld16(xp + 2));
         const uint8_t * sc_raw = xp + 4;
         const uint8_t * qs     = xp + 16;
 
@@ -1132,8 +1148,8 @@ static inline float moe_cpu_vec_dot_q4_K_q8_1_avx2(
 
             const uint8_t * yp0 = yp + (size_t) (2 * g + 0) * sizeof(moe_cpu_block_q8_1);
             const uint8_t * yp1 = yp + (size_t) (2 * g + 1) * sizeof(moe_cpu_block_q8_1);
-            const float d8_0 = moe_cpu_f16_to_f32(moe_cpu_ld16(yp0));
-            const float d8_1 = moe_cpu_f16_to_f32(moe_cpu_ld16(yp1));
+            const float d8_0 = moe_cpu_f16_to_f32_f16c(moe_cpu_ld16(yp0));
+            const float d8_1 = moe_cpu_f16_to_f32_f16c(moe_cpu_ld16(yp1));
 
             const __m256i y0 = _mm256_loadu_si256((const __m256i *) (yp0 + 4));
             const __m256i y1 = _mm256_loadu_si256((const __m256i *) (yp1 + 4));
@@ -1179,8 +1195,8 @@ static inline float moe_cpu_vec_dot_q5_K_q8_1_avx2(
             _mm_prefetch((const char *) (xp + 2 * sizeof(moe_cpu_block_q5_K) + 64), _MM_HINT_T0);
             _mm_prefetch((const char *) (xp + 2 * sizeof(moe_cpu_block_q5_K) + 128), _MM_HINT_T0);
         }
-        const float dw    = moe_cpu_f16_to_f32(moe_cpu_ld16(xp + 0));
-        const float dminw = moe_cpu_f16_to_f32(moe_cpu_ld16(xp + 2));
+        const float dw    = moe_cpu_f16_to_f32_f16c(moe_cpu_ld16(xp + 0));
+        const float dminw = moe_cpu_f16_to_f32_f16c(moe_cpu_ld16(xp + 2));
         const uint8_t * sc_raw = xp + 4;
         const __m256i qh_v     = _mm256_loadu_si256((const __m256i *) (xp + 16));
         const uint8_t * qs     = xp + 48;
@@ -1205,8 +1221,8 @@ static inline float moe_cpu_vec_dot_q5_K_q8_1_avx2(
 
             const uint8_t * yp0 = yp + (size_t) (2 * g + 0) * sizeof(moe_cpu_block_q8_1);
             const uint8_t * yp1 = yp + (size_t) (2 * g + 1) * sizeof(moe_cpu_block_q8_1);
-            const float d8_0 = moe_cpu_f16_to_f32(moe_cpu_ld16(yp0));
-            const float d8_1 = moe_cpu_f16_to_f32(moe_cpu_ld16(yp1));
+            const float d8_0 = moe_cpu_f16_to_f32_f16c(moe_cpu_ld16(yp0));
+            const float d8_1 = moe_cpu_f16_to_f32_f16c(moe_cpu_ld16(yp1));
 
             const __m256i y0 = _mm256_loadu_si256((const __m256i *) (yp0 + 4));
             const __m256i y1 = _mm256_loadu_si256((const __m256i *) (yp1 + 4));
@@ -1227,8 +1243,8 @@ static inline float moe_cpu_vec_dot_q5_K_q8_1_avx2(
     return acc;
 }
 
-// Exact IQ4_XS x Q8_1 via 128-bit pshufb LUT + cvtepi8_epi16 + madd_epi16.
-// Zero -128 sign-wrap bug, zero overflow, 0-ULP bitwise identical to scalar!
+// Exact IQ4_XS x Q8_1 via 256-bit split pos/neg pshufb LUT + maddubs_epi16 + F16C.
+// Zero -128 sign-wrap bug, zero int16 overflow, 0-ULP bitwise identical to scalar!
 MOE_CPU_POOL_AVX2_TARGET
 static inline float moe_cpu_vec_dot_iq4_xs_q8_1_avx2(
         const void * vx,
@@ -1239,8 +1255,10 @@ static inline float moe_cpu_vec_dot_iq4_xs_q8_1_avx2(
 #endif
     const uint8_t * xb = (const uint8_t *) vx;
     const uint8_t * yb = (const uint8_t *) vy;
-    const __m128i lut128     = _mm_loadu_si128((const __m128i *) moe_cpu_kvalues_iq4nl);
-    const __m128i lowmask128 = _mm_set1_epi8(0x0F);
+    const __m256i lut_pos = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *) moe_cpu_kvalues_iq4nl_pos));
+    const __m256i lut_neg = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *) moe_cpu_kvalues_iq4nl_neg));
+    const __m256i lowmask = _mm256_set1_epi8(0x0F);
+    const __m256i ones16  = _mm256_set1_epi16(1);
     float acc = 0.0f;
 
     for (int i = 0; i < nb; ++i) {
@@ -1250,26 +1268,25 @@ static inline float moe_cpu_vec_dot_iq4_xs_q8_1_avx2(
             _mm_prefetch((const char *) (xp + 2 * sizeof(moe_cpu_block_iq4_xs)), _MM_HINT_T0);
             _mm_prefetch((const char *) (xp + 2 * sizeof(moe_cpu_block_iq4_xs) + 64), _MM_HINT_T0);
         }
-        const float    dw       = moe_cpu_f16_to_f32(moe_cpu_ld16(xp + 0));
+        const float    dw       = moe_cpu_f16_to_f32_f16c(moe_cpu_ld16(xp + 0));
         const uint16_t scales_h = moe_cpu_ld16(xp + 2);
         const uint8_t * scales_l = xp + 4;
         const uint8_t * qs       = xp + 8;
 
         for (int ib = 0; ib < 8; ++ib) {
             const uint8_t * ypi = yp + (size_t) ib * sizeof(moe_cpu_block_q8_1);
-            const float     d8  = moe_cpu_f16_to_f32(moe_cpu_ld16(ypi));
+            const float     d8  = moe_cpu_f16_to_f32_f16c(moe_cpu_ld16(ypi));
             const int32_t   ls  = (int32_t) (((scales_l[ib >> 1] >> ((ib & 1) << 2)) & 0x0Fu) |
                                              (((scales_h >> (2 * ib)) & 0x03u) << 4));
 
-            const __m128i q    = _mm_loadu_si128((const __m128i *) (qs + 16 * ib));
-            const __m128i wlo8 = _mm_shuffle_epi8(lut128, _mm_and_si128(q, lowmask128));
-            const __m128i whi8 = _mm_shuffle_epi8(lut128, _mm_and_si128(_mm_srli_epi16(q, 4), lowmask128));
-            const __m128i ylo8 = _mm_loadu_si128((const __m128i *) (ypi + 4));
-            const __m128i yhi8 = _mm_loadu_si128((const __m128i *) (ypi + 20));
-            const __m256i p = _mm256_add_epi32(
-                _mm256_madd_epi16(_mm256_cvtepi8_epi16(wlo8), _mm256_cvtepi8_epi16(ylo8)),
-                _mm256_madd_epi16(_mm256_cvtepi8_epi16(whi8), _mm256_cvtepi8_epi16(yhi8)));
-            const int32_t sumi = moe_cpu_hsum_epi32_256(p);
+            const __m128i q128 = _mm_loadu_si128((const __m128i *) (qs + 16 * ib));
+            const __m256i q256 = _mm256_inserti128_si256(_mm256_castsi128_si256(q128), _mm_srli_epi16(q128, 4), 1);
+            const __m256i idx  = _mm256_and_si256(q256, lowmask);
+            const __m256i wp   = _mm256_shuffle_epi8(lut_pos, idx);
+            const __m256i wn   = _mm256_shuffle_epi8(lut_neg, idx);
+            const __m256i yv   = _mm256_loadu_si256((const __m256i *) (ypi + 4));
+            const __m256i p16  = _mm256_sub_epi16(_mm256_maddubs_epi16(wp, yv), _mm256_maddubs_epi16(wn, yv));
+            const int32_t sumi = moe_cpu_hsum_epi32_256(_mm256_madd_epi16(p16, ones16));
 
             const float d = dw * d8;
             acc += d * (float) (sumi * (ls - 32));
@@ -1278,8 +1295,214 @@ static inline float moe_cpu_vec_dot_iq4_xs_q8_1_avx2(
     return acc;
 }
 
-// Exact IQ4_NL x Q8_1 via 128-bit pshufb LUT + cvtepi8_epi16 + madd_epi16.
-// Zero -128 sign-wrap bug, zero overflow, 0-ULP bitwise identical to scalar!
+// Pre-convert Q8_1 block FP16 scales into a contiguous FP32 array using F16C.
+MOE_CPU_POOL_AVX2_TARGET
+static inline void moe_cpu_preconvert_q8_1_d_avx2(
+        const void * vy,
+        int          n_q8_blocks,
+        float *      d8_out) noexcept {
+    const uint8_t * yb = (const uint8_t *) vy;
+    int i = 0;
+    for (; i + 4 <= n_q8_blocks; i += 4) {
+        const __m128i h4 = _mm_setr_epi16(
+                (short) moe_cpu_ld16(yb + (size_t) (i + 0) * sizeof(moe_cpu_block_q8_1)),
+                (short) moe_cpu_ld16(yb + (size_t) (i + 1) * sizeof(moe_cpu_block_q8_1)),
+                (short) moe_cpu_ld16(yb + (size_t) (i + 2) * sizeof(moe_cpu_block_q8_1)),
+                (short) moe_cpu_ld16(yb + (size_t) (i + 3) * sizeof(moe_cpu_block_q8_1)),
+                0, 0, 0, 0);
+        _mm_storeu_ps(d8_out + i, _mm_cvtph_ps(h4));
+    }
+    for (; i < n_q8_blocks; ++i) {
+        d8_out[i] = moe_cpu_f16_to_f32_f16c(moe_cpu_ld16(yb + (size_t) i * sizeof(moe_cpu_block_q8_1)));
+    }
+}
+
+// 4-row batched IQ4_XS x Q8_1 (shares one yv load and one 4-way horizontal sum across 4 rows).
+// 0-ULP bitwise identical to moe_cpu_vec_dot_iq4_xs_q8_1_scalar on all 4 outputs!
+MOE_CPU_POOL_AVX2_TARGET
+static inline void moe_cpu_dot4_iq4_xs_q8_1_avx2(
+        const uint8_t * x0,
+        const uint8_t * x1,
+        const uint8_t * x2,
+        const uint8_t * x3,
+        const void *    vy,
+        const float *   d8_arr,
+        int             nb,
+        float           out4[4]) noexcept {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    const uint8_t * yb = (const uint8_t *) vy;
+    const __m256i lut_pos = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *) moe_cpu_kvalues_iq4nl_pos));
+    const __m256i lut_neg = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *) moe_cpu_kvalues_iq4nl_neg));
+    const __m256i lowmask = _mm256_set1_epi8(0x0F);
+    const __m256i ones16  = _mm256_set1_epi16(1);
+    const __m128i c0f_128 = _mm_set1_epi32(0x0F);
+    const __m128i c03_128 = _mm_set1_epi32(0x03);
+    const __m128i c32_128 = _mm_set1_epi32(32);
+
+    __m128 acc4 = _mm_setzero_ps();
+
+    for (int i = 0; i < nb; ++i) {
+        const size_t off = (size_t) i * sizeof(moe_cpu_block_iq4_xs);
+        const uint8_t * xp0 = x0 + off;
+        const uint8_t * xp1 = x1 + off;
+        const uint8_t * xp2 = x2 + off;
+        const uint8_t * xp3 = x3 + off;
+        const uint8_t * yp  = yb + (size_t) i * 8u * sizeof(moe_cpu_block_q8_1);
+        if (i + 2 < nb) {
+            const size_t pf = 2u * sizeof(moe_cpu_block_iq4_xs);
+            _mm_prefetch((const char *) (xp0 + pf),      _MM_HINT_T0);
+            _mm_prefetch((const char *) (xp0 + pf + 64), _MM_HINT_T0);
+            _mm_prefetch((const char *) (xp1 + pf),      _MM_HINT_T0);
+            _mm_prefetch((const char *) (xp1 + pf + 64), _MM_HINT_T0);
+            _mm_prefetch((const char *) (xp2 + pf),      _MM_HINT_T0);
+            _mm_prefetch((const char *) (xp2 + pf + 64), _MM_HINT_T0);
+            _mm_prefetch((const char *) (xp3 + pf),      _MM_HINT_T0);
+            _mm_prefetch((const char *) (xp3 + pf + 64), _MM_HINT_T0);
+        }
+
+        const __m128i dw16 = _mm_setr_epi16(
+                (short) moe_cpu_ld16(xp0 + 0),
+                (short) moe_cpu_ld16(xp1 + 0),
+                (short) moe_cpu_ld16(xp2 + 0),
+                (short) moe_cpu_ld16(xp3 + 0),
+                0, 0, 0, 0);
+        const __m128  dw4 = _mm_cvtph_ps(dw16);
+        const __m128i sh4 = _mm_setr_epi32(
+                (int) moe_cpu_ld16(xp0 + 2),
+                (int) moe_cpu_ld16(xp1 + 2),
+                (int) moe_cpu_ld16(xp2 + 2),
+                (int) moe_cpu_ld16(xp3 + 2));
+        const __m128i sl4 = _mm_setr_epi32(
+                (int) moe_cpu_ld32(xp0 + 4),
+                (int) moe_cpu_ld32(xp1 + 4),
+                (int) moe_cpu_ld32(xp2 + 4),
+                (int) moe_cpu_ld32(xp3 + 4));
+
+        for (int ib = 0; ib < 8; ++ib) {
+            const uint8_t * ypi = yp + (size_t) ib * sizeof(moe_cpu_block_q8_1);
+            const __m256i   yv  = _mm256_loadu_si256((const __m256i *) (ypi + 4));
+            const size_t qoff   = 8u + (size_t) (16 * ib);
+
+            const __m128i q0_128 = _mm_loadu_si128((const __m128i *) (xp0 + qoff));
+            const __m128i q1_128 = _mm_loadu_si128((const __m128i *) (xp1 + qoff));
+            const __m128i q2_128 = _mm_loadu_si128((const __m128i *) (xp2 + qoff));
+            const __m128i q3_128 = _mm_loadu_si128((const __m128i *) (xp3 + qoff));
+
+            const __m256i idx0 = _mm256_and_si256(_mm256_inserti128_si256(_mm256_castsi128_si256(q0_128), _mm_srli_epi16(q0_128, 4), 1), lowmask);
+            const __m256i idx1 = _mm256_and_si256(_mm256_inserti128_si256(_mm256_castsi128_si256(q1_128), _mm_srli_epi16(q1_128, 4), 1), lowmask);
+            const __m256i idx2 = _mm256_and_si256(_mm256_inserti128_si256(_mm256_castsi128_si256(q2_128), _mm_srli_epi16(q2_128, 4), 1), lowmask);
+            const __m256i idx3 = _mm256_and_si256(_mm256_inserti128_si256(_mm256_castsi128_si256(q3_128), _mm_srli_epi16(q3_128, 4), 1), lowmask);
+
+            const __m256i p0 = _mm256_madd_epi16(_mm256_sub_epi16(
+                    _mm256_maddubs_epi16(_mm256_shuffle_epi8(lut_pos, idx0), yv),
+                    _mm256_maddubs_epi16(_mm256_shuffle_epi8(lut_neg, idx0), yv)), ones16);
+            const __m256i p1 = _mm256_madd_epi16(_mm256_sub_epi16(
+                    _mm256_maddubs_epi16(_mm256_shuffle_epi8(lut_pos, idx1), yv),
+                    _mm256_maddubs_epi16(_mm256_shuffle_epi8(lut_neg, idx1), yv)), ones16);
+            const __m256i p2 = _mm256_madd_epi16(_mm256_sub_epi16(
+                    _mm256_maddubs_epi16(_mm256_shuffle_epi8(lut_pos, idx2), yv),
+                    _mm256_maddubs_epi16(_mm256_shuffle_epi8(lut_neg, idx2), yv)), ones16);
+            const __m256i p3 = _mm256_madd_epi16(_mm256_sub_epi16(
+                    _mm256_maddubs_epi16(_mm256_shuffle_epi8(lut_pos, idx3), yv),
+                    _mm256_maddubs_epi16(_mm256_shuffle_epi8(lut_neg, idx3), yv)), ones16);
+
+            const __m256i s01   = _mm256_hadd_epi32(p0, p1);
+            const __m256i s23   = _mm256_hadd_epi32(p2, p3);
+            const __m256i s0123 = _mm256_hadd_epi32(s01, s23);
+            const __m128i sumi4 = _mm_add_epi32(_mm256_castsi256_si128(s0123),
+                                                _mm256_extracti128_si256(s0123, 1));
+
+            const __m128i ls4 = _mm_sub_epi32(
+                    _mm_or_si128(_mm_and_si128(_mm_srli_epi32(sl4, 4 * ib), c0f_128),
+                                 _mm_slli_epi32(_mm_and_si128(_mm_srli_epi32(sh4, 2 * ib), c03_128), 4)),
+                    c32_128);
+
+            const __m128i prod4 = _mm_mullo_epi32(sumi4, ls4);
+            const __m128  d4    = _mm_mul_ps(dw4, _mm_set1_ps(d8_arr[8 * i + ib]));
+            acc4                = _mm_add_ps(acc4, _mm_mul_ps(d4, _mm_cvtepi32_ps(prod4)));
+        }
+    }
+
+    _mm_storeu_ps(out4, acc4);
+}
+
+MOE_CPU_POOL_AVX2_TARGET
+static inline void moe_cpu_gemv_iq4_xs_rows_avx2(
+        const uint8_t * w_base,
+        size_t          row_stride_bytes,
+        const void *    x_q8_1,
+        int             ncols_x,
+        float *         out,
+        int             r0,
+        int             r1) noexcept {
+    const int nb = ncols_x / 256;
+    if (nb > 0 && nb <= 64) {
+        float d8_arr[512];
+        moe_cpu_preconvert_q8_1_d_avx2(x_q8_1, 8 * nb, d8_arr);
+        int r = r0;
+        for (; r + 4 <= r1; r += 4) {
+            const uint8_t * p0 = w_base + (size_t) (r + 0) * row_stride_bytes;
+            const uint8_t * p1 = w_base + (size_t) (r + 1) * row_stride_bytes;
+            const uint8_t * p2 = w_base + (size_t) (r + 2) * row_stride_bytes;
+            const uint8_t * p3 = w_base + (size_t) (r + 3) * row_stride_bytes;
+            moe_cpu_dot4_iq4_xs_q8_1_avx2(p0, p1, p2, p3, x_q8_1, d8_arr, nb, out + r);
+        }
+        for (; r < r1; ++r) {
+            out[r] = moe_cpu_vec_dot_iq4_xs_q8_1_avx2(w_base + (size_t) r * row_stride_bytes, x_q8_1, nb);
+        }
+    } else {
+        for (int r = r0; r < r1; ++r) {
+            out[r] = moe_cpu_vec_dot_iq4_xs_q8_1_avx2(w_base + (size_t) r * row_stride_bytes, x_q8_1, nb);
+        }
+    }
+}
+
+MOE_CPU_POOL_AVX2_TARGET
+static inline void moe_cpu_gemv_glu_iq4_xs_rows_avx2(
+        const uint8_t * up_base,
+        size_t          up_row_stride,
+        const uint8_t * gate_base,
+        size_t          gate_row_stride,
+        const void *    x_q8_1,
+        int             ncols_x,
+        moe_cpu_glu_op  glu_op,
+        float           glu_limit,
+        float *         out,
+        int             r0,
+        int             r1) noexcept {
+    const int nb = ncols_x / 256;
+    if (nb > 0 && nb <= 64) {
+        float d8_arr[512];
+        moe_cpu_preconvert_q8_1_d_avx2(x_q8_1, 8 * nb, d8_arr);
+        int r = r0;
+        for (; r + 2 <= r1; r += 2) {
+            float tmp4[4];
+            const uint8_t * up0 = up_base   + (size_t) (r + 0) * up_row_stride;
+            const uint8_t * up1 = up_base   + (size_t) (r + 1) * up_row_stride;
+            const uint8_t * gt0 = gate_base + (size_t) (r + 0) * gate_row_stride;
+            const uint8_t * gt1 = gate_base + (size_t) (r + 1) * gate_row_stride;
+            moe_cpu_dot4_iq4_xs_q8_1_avx2(up0, up1, gt0, gt1, x_q8_1, d8_arr, nb, tmp4);
+            out[r + 0] = moe_cpu_apply_glu(glu_op, tmp4[2], tmp4[0], glu_limit);
+            out[r + 1] = moe_cpu_apply_glu(glu_op, tmp4[3], tmp4[1], glu_limit);
+        }
+        for (; r < r1; ++r) {
+            const float up_v   = moe_cpu_vec_dot_iq4_xs_q8_1_avx2(up_base   + (size_t) r * up_row_stride,   x_q8_1, nb);
+            const float gate_v = moe_cpu_vec_dot_iq4_xs_q8_1_avx2(gate_base + (size_t) r * gate_row_stride, x_q8_1, nb);
+            out[r] = moe_cpu_apply_glu(glu_op, gate_v, up_v, glu_limit);
+        }
+    } else {
+        for (int r = r0; r < r1; ++r) {
+            const float up_v   = moe_cpu_vec_dot_iq4_xs_q8_1_avx2(up_base   + (size_t) r * up_row_stride,   x_q8_1, nb);
+            const float gate_v = moe_cpu_vec_dot_iq4_xs_q8_1_avx2(gate_base + (size_t) r * gate_row_stride, x_q8_1, nb);
+            out[r] = moe_cpu_apply_glu(glu_op, gate_v, up_v, glu_limit);
+        }
+    }
+}
+
+// Exact IQ4_NL x Q8_1 via 256-bit split pos/neg pshufb LUT + maddubs_epi16 + F16C.
+// Zero -128 sign-wrap bug, zero int16 overflow, 0-ULP bitwise identical to scalar!
 MOE_CPU_POOL_AVX2_TARGET
 static inline float moe_cpu_vec_dot_iq4_nl_q8_1_avx2(
         const void * vx,
@@ -1290,8 +1513,10 @@ static inline float moe_cpu_vec_dot_iq4_nl_q8_1_avx2(
 #endif
     const uint8_t * xb = (const uint8_t *) vx;
     const uint8_t * yb = (const uint8_t *) vy;
-    const __m128i lut128     = _mm_loadu_si128((const __m128i *) moe_cpu_kvalues_iq4nl);
-    const __m128i lowmask128 = _mm_set1_epi8(0x0F);
+    const __m256i lut_pos = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *) moe_cpu_kvalues_iq4nl_pos));
+    const __m256i lut_neg = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *) moe_cpu_kvalues_iq4nl_neg));
+    const __m256i lowmask = _mm256_set1_epi8(0x0F);
+    const __m256i ones16  = _mm256_set1_epi16(1);
     float acc = 0.0f;
 
     for (int i = 0; i < nb; ++i) {
@@ -1300,18 +1525,17 @@ static inline float moe_cpu_vec_dot_iq4_nl_q8_1_avx2(
         if (i + 4 < nb) {
             _mm_prefetch((const char *) (xp + 4 * sizeof(moe_cpu_block_iq4_nl)), _MM_HINT_T0);
         }
-        const float dw = moe_cpu_f16_to_f32(moe_cpu_ld16(xp + 0));
-        const float d8 = moe_cpu_f16_to_f32(moe_cpu_ld16(yp + 0));
+        const float dw = moe_cpu_f16_to_f32_f16c(moe_cpu_ld16(xp + 0));
+        const float d8 = moe_cpu_f16_to_f32_f16c(moe_cpu_ld16(yp + 0));
 
-        const __m128i q    = _mm_loadu_si128((const __m128i *) (xp + 2));
-        const __m128i wlo8 = _mm_shuffle_epi8(lut128, _mm_and_si128(q, lowmask128));
-        const __m128i whi8 = _mm_shuffle_epi8(lut128, _mm_and_si128(_mm_srli_epi16(q, 4), lowmask128));
-        const __m128i ylo8 = _mm_loadu_si128((const __m128i *) (yp + 4));
-        const __m128i yhi8 = _mm_loadu_si128((const __m128i *) (yp + 20));
-        const __m256i p = _mm256_add_epi32(
-            _mm256_madd_epi16(_mm256_cvtepi8_epi16(wlo8), _mm256_cvtepi8_epi16(ylo8)),
-            _mm256_madd_epi16(_mm256_cvtepi8_epi16(whi8), _mm256_cvtepi8_epi16(yhi8)));
-        const int32_t sumi = moe_cpu_hsum_epi32_256(p);
+        const __m128i q128 = _mm_loadu_si128((const __m128i *) (xp + 2));
+        const __m256i q256 = _mm256_inserti128_si256(_mm256_castsi128_si256(q128), _mm_srli_epi16(q128, 4), 1);
+        const __m256i idx  = _mm256_and_si256(q256, lowmask);
+        const __m256i wp   = _mm256_shuffle_epi8(lut_pos, idx);
+        const __m256i wn   = _mm256_shuffle_epi8(lut_neg, idx);
+        const __m256i yv   = _mm256_loadu_si256((const __m256i *) (yp + 4));
+        const __m256i p16  = _mm256_sub_epi16(_mm256_maddubs_epi16(wp, yv), _mm256_maddubs_epi16(wn, yv));
+        const int32_t sumi = moe_cpu_hsum_epi32_256(_mm256_madd_epi16(p16, ones16));
 
         const float d = dw * d8;
         acc += d * (float) sumi;
@@ -1349,7 +1573,7 @@ static inline float moe_cpu_vec_dot_q6_K_q8_1_avx2(
         const uint8_t * ql = xp + 0;
         const uint8_t * qh = xp + 128;
         const int8_t  * sc = (const int8_t *) (xp + 192);
-        const float     dw = moe_cpu_f16_to_f32(moe_cpu_ld16(xp + 208));
+        const float     dw = moe_cpu_f16_to_f32_f16c(moe_cpu_ld16(xp + 208));
 
         float sumf = 0.0f;
         for (int h = 0; h < 2; ++h) {
@@ -1375,7 +1599,7 @@ static inline float moe_cpu_vec_dot_q6_K_q8_1_avx2(
 
             for (int q = 0; q < 4; ++q) {
                 const uint8_t * ypq = yp_h + (size_t) q * sizeof(moe_cpu_block_q8_1);
-                const float d8 = moe_cpu_f16_to_f32(moe_cpu_ld16(ypq));
+                const float d8 = moe_cpu_f16_to_f32_f16c(moe_cpu_ld16(ypq));
                 const __m256i yv = _mm256_loadu_si256((const __m256i *) (ypq + 4));
 
                 const __m256i p16   = _mm256_sub_epi16(_mm256_maddubs_epi16(w[q], yv),
@@ -1419,7 +1643,7 @@ static inline float moe_cpu_vec_dot_iq3_s_q8_1_avx2(
             _mm_prefetch((const char *) (xp + 2 * sizeof(moe_cpu_block_iq3_s)), _MM_HINT_T0);
             _mm_prefetch((const char *) (xp + 2 * sizeof(moe_cpu_block_iq3_s) + 64), _MM_HINT_T0);
         }
-        const float     dw     = moe_cpu_f16_to_f32(moe_cpu_ld16(xp + 0));
+        const float     dw     = moe_cpu_f16_to_f32_f16c(moe_cpu_ld16(xp + 0));
         const uint8_t * qs     = xp + 2;
         const uint8_t * qh     = xp + 66;
         const uint8_t * signs  = xp + 74;
@@ -1447,7 +1671,7 @@ static inline float moe_cpu_vec_dot_iq3_s_q8_1_avx2(
             const __m256i  g_neg    = _mm256_and_si256(neg_mask, gv);
 
             const uint8_t * ypg = yp + (size_t) g * sizeof(moe_cpu_block_q8_1);
-            const float     d8  = moe_cpu_f16_to_f32(moe_cpu_ld16(ypg));
+            const float     d8  = moe_cpu_f16_to_f32_f16c(moe_cpu_ld16(ypg));
             const __m256i   yv  = _mm256_loadu_si256((const __m256i *) (ypg + 4));
 
             const __m256i p16  = _mm256_sub_epi16(_mm256_maddubs_epi16(g_pos, yv),
@@ -1487,7 +1711,7 @@ static inline float moe_cpu_vec_dot_iq2_s_q8_1_avx2(
             _mm_prefetch((const char *) (xp + 2 * sizeof(moe_cpu_block_iq2_s)), _MM_HINT_T0);
             _mm_prefetch((const char *) (xp + 2 * sizeof(moe_cpu_block_iq2_s) + 64), _MM_HINT_T0);
         }
-        const float     dw     = moe_cpu_f16_to_f32(moe_cpu_ld16(xp + 0));
+        const float     dw     = moe_cpu_f16_to_f32_f16c(moe_cpu_ld16(xp + 0));
         const uint8_t * qs     = xp + 2;
         const uint8_t * signs  = xp + 34;
         const uint8_t * qh     = xp + 66;
@@ -1511,7 +1735,7 @@ static inline float moe_cpu_vec_dot_iq2_s_q8_1_avx2(
             const __m256i  g_neg    = _mm256_and_si256(neg_mask, gv);
 
             const uint8_t * ypg = yp + (size_t) g * sizeof(moe_cpu_block_q8_1);
-            const float     d8  = moe_cpu_f16_to_f32(moe_cpu_ld16(ypg));
+            const float     d8  = moe_cpu_f16_to_f32_f16c(moe_cpu_ld16(ypg));
             const __m256i   yv  = _mm256_loadu_si256((const __m256i *) (ypg + 4));
 
             const __m256i p16   = _mm256_sub_epi16(_mm256_maddubs_epi16(g_pos, yv),
@@ -1656,6 +1880,12 @@ static inline void moe_cpu_gemv_rows(
         int             r0,
         int             r1,
         bool            use_avx2) noexcept {
+#if MOE_CPU_POOL_COMPILED_AVX2
+    if (qtype == MOE_CPU_QTYPE_IQ4_XS && use_avx2) {
+        moe_cpu_gemv_iq4_xs_rows_avx2(w_base, row_stride_bytes, x_q8_1, ncols_x, out, r0, r1);
+        return;
+    }
+#endif
     for (int r = r0; r < r1; ++r) {
         out[r] = moe_cpu_vec_dot_dispatch(qtype, w_base + (size_t) r * row_stride_bytes, x_q8_1, ncols_x, use_avx2);
     }
@@ -1675,6 +1905,13 @@ static inline void moe_cpu_gemv_glu_rows(
         int             r0,
         int             r1,
         bool            use_avx2) noexcept {
+#if MOE_CPU_POOL_COMPILED_AVX2
+    if (qtype == MOE_CPU_QTYPE_IQ4_XS && use_avx2) {
+        moe_cpu_gemv_glu_iq4_xs_rows_avx2(up_base, up_row_stride, gate_base, gate_row_stride,
+                                          x_q8_1, ncols_x, glu_op, glu_limit, out, r0, r1);
+        return;
+    }
+#endif
     for (int r = r0; r < r1; ++r) {
         const float up_v   = moe_cpu_vec_dot_dispatch(qtype, up_base   + (size_t) r * up_row_stride,   x_q8_1, ncols_x, use_avx2);
         const float gate_v = moe_cpu_vec_dot_dispatch(qtype, gate_base + (size_t) r * gate_row_stride, x_q8_1, ncols_x, use_avx2);

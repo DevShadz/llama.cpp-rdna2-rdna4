@@ -413,9 +413,9 @@ static void test_planner_and_calibrator() {
         CHECK(coff.pcie_frac_explicit && std::fabs(coff.explicit_pcie_frac - 0.35) < 1e-9);
         CHECK(coff.min_commit_mib == 4096);
 
-        // Default is OFF (opt-in feature); an explicit `auto`/`default` selects AUTO.
+        // Default is AUTO (slow-link scoped); explicit `0`/`off` disables it.
         const moe_cpu_pool_config cdef = moe_cpu_pool_parse_config(nullptr, nullptr, nullptr, nullptr, 16);
-        CHECK(cdef.mode == MOE_CPU_POOL_OFF);
+        CHECK(cdef.mode == MOE_CPU_POOL_AUTO);
         CHECK(cdef.threads == 12);
         const moe_cpu_pool_config cauto = moe_cpu_pool_parse_config("auto", nullptr, nullptr, nullptr, 16);
         CHECK(cauto.mode == MOE_CPU_POOL_AUTO);
@@ -455,8 +455,21 @@ static void test_planner_and_calibrator() {
         const auto phit = moe_cpu_pool_plan_activation(in);
         CHECK(phit.dormant && !phit.enabled);
 
-        // Same overflow with hit_rate 88% -> ACTIVE!
+        // AUTO stays dormant on fast links (>= slow_link_gbs) without explicit pcie_frac.
         in.runtime_hit_rate = 0.88;
+        const auto pfast_auto = moe_cpu_pool_plan_activation(in);
+        CHECK(pfast_auto.dormant && !pfast_auto.enabled);
+
+        // AUTO activates on slow links (< slow_link_gbs) with pcie_frac=0.0.
+        in.link_gbs = 2.6;
+        const auto pslow_auto = moe_cpu_pool_plan_activation(in);
+        CHECK(!pslow_auto.dormant && pslow_auto.enabled && pslow_auto.self_calibrate);
+        CHECK(pslow_auto.worker_threads == 12);
+        CHECK(std::fabs(pslow_auto.initial_pcie_frac - 0.0) < 1e-9);
+
+        // Same overflow on fast link with FORCE mode -> ACTIVE with hybrid pcie_frac!
+        in.cfg.mode = MOE_CPU_POOL_FORCE;
+        in.link_gbs = 28.3;
         const auto pact = moe_cpu_pool_plan_activation(in);
         CHECK(!pact.dormant && pact.enabled && pact.self_calibrate);
         CHECK(pact.worker_threads == 12);
@@ -466,7 +479,7 @@ static void test_planner_and_calibrator() {
         in.cfg.mode = MOE_CPU_POOL_OFF;
         const auto poff = moe_cpu_pool_plan_activation(in);
         CHECK(poff.dormant && !poff.enabled && poff.worker_threads == 0);
-        in.cfg.mode = MOE_CPU_POOL_AUTO;
+        in.cfg.mode = MOE_CPU_POOL_FORCE;
 
         // Low pageable-RAM commit headroom (< 2 GiB) -> dormant (no Windows pagefile thrash).
         in.commit_headroom_bytes = (int64_t) 512 << 20;
@@ -498,7 +511,7 @@ static void test_planner_and_calibrator() {
         moe_cpu_pool_calibrator cal_dev1;
 
         moe_cpu_pool_activation_input in{};
-        in.cfg                 = moe_cpu_pool_parse_config("auto", nullptr, nullptr, nullptr, 16);
+        in.cfg                 = moe_cpu_pool_parse_config("1", nullptr, nullptr, nullptr, 16);
         in.n_overflow_tables   = 72;
         in.vram_residency_frac = 0.55;
         in.runtime_hit_rate    = 0.88;
@@ -595,8 +608,8 @@ static void test_planner_and_calibrator() {
         const int cap_tot_640 = moe_cpu_pool_max_jobs_for_shape(2560, 640, 4, true, false);
         CHECK(cap_gu_640 > 0 && cap_gu_640 * 2 <= cap_tot_640);
         const int cap_dn_2560 = moe_cpu_pool_max_jobs_for_shape(512, 2560, 4, false, false);
-        CHECK(cap_dn_2560 == 3);  // 3 * 2560 = 7680 <= 8192 floats
-        CHECK(moe_cpu_pool_max_jobs_for_shape(512, 16384, 1, false, false) == 0);  // > 32 KiB safely declined
+        CHECK(cap_dn_2560 == 6);  // 6 * 2560 = 15360 <= 16384 floats
+        CHECK(moe_cpu_pool_max_jobs_for_shape(512, 32768, 1, false, false) == 0);  // > 64 KiB safely declined
 
         // P1-4: Broadcast MUL_MAT_ID (nchannels_y > 1) planner vs publisher cap invariant.
         // Conservative planner uses shared_x_across_slots=false (since nchannels_y is unknown at
@@ -646,7 +659,7 @@ static void test_planner_and_calibrator() {
     // P2-4: Commit headroom boundary check (below / exact / above min_commit_mib).
     {
         moe_cpu_pool_activation_input in{};
-        in.cfg                 = moe_cpu_pool_parse_config("auto", nullptr, nullptr, "2048", 16);
+        in.cfg                 = moe_cpu_pool_parse_config("1", nullptr, nullptr, "2048", 16);
         in.n_overflow_tables   = 24;
         in.vram_residency_frac = 0.50;
         in.link_gbs            = 25.0;
@@ -1565,6 +1578,204 @@ static void test_quant_exactness(bool falsify) {
         }
     }
 
+    // 2G. Exhaustive non-NaN FP16 F16C parity + IQ4_XS/IQ4_NL/Q5_K AVX2 vs scalar + 4-row IQ4_XS GEMV/GLU (0-ULP exact)
+    if (can_avx2) {
+#if MOE_CPU_POOL_COMPILED_AVX2
+        for (uint32_t h = 0; h < 65536u; ++h) {
+            if ((h & 0x7C00u) == 0x7C00u && (h & 0x03FFu) != 0u) {
+                continue;  // skip NaNs (quiet/signaling payload bit conventions may differ)
+            }
+            const float f_sc = moe_cpu_f16_to_f32((uint16_t) h);
+            const float f_hw = moe_cpu_f16_to_f32_f16c((uint16_t) h);
+            CHECK(float_ulp_diff(f_sc, f_hw) == 0u);
+        }
+#endif
+    }
+    {
+        const int dims256[] = { 1, 2, 8 };  // ncols = 256, 512, 2048
+        for (int nb : dims256) {
+            for (int trial = 0; trial < 8; ++trial) {
+                std::vector<moe_cpu_block_iq4_xs> bx((size_t) nb);
+                std::vector<moe_cpu_block_q8_1>   by((size_t) nb * 8u);
+                for (int b = 0; b < nb; ++b) {
+                    auto & blk = bx[(size_t) b];
+                    if (trial == 0) {
+                        std::memset(&blk, 0, sizeof(blk));
+                    } else if (trial == 1) {  // worst-case qs=0x00 (-127), max scale, y=-128
+                        blk.d        = f32_to_f16(1.75f);
+                        blk.scales_h = 0xFFFFu;
+                        std::memset(blk.scales_l, 0xFF, sizeof(blk.scales_l));
+                        std::memset(blk.qs, 0x00, sizeof(blk.qs));
+                    } else if (trial == 2) {  // worst-case qs=0xFF (+113), min scale, y=-128
+                        blk.d        = f32_to_f16(-1.75f);
+                        blk.scales_h = 0x0000u;
+                        std::memset(blk.scales_l, 0x00, sizeof(blk.scales_l));
+                        std::memset(blk.qs, 0xFF, sizeof(blk.qs));
+                    } else if (trial == 3) {  // subnormal d
+                        blk.d        = 0x0027u;
+                        blk.scales_h = (uint16_t) (dist_u8(rng) | (dist_u8(rng) << 8));
+                        for (int k = 0; k < 4; ++k)   { blk.scales_l[k] = (uint8_t) dist_u8(rng); }
+                        for (int k = 0; k < 128; ++k) { blk.qs[k] = (uint8_t) dist_u8(rng); }
+                    } else {
+                        blk.d        = f32_to_f16(dist_sc(rng));
+                        blk.scales_h = (uint16_t) (dist_u8(rng) | (dist_u8(rng) << 8));
+                        for (int k = 0; k < 4; ++k)   { blk.scales_l[k] = (uint8_t) dist_u8(rng); }
+                        for (int k = 0; k < 128; ++k) { blk.qs[k] = (uint8_t) dist_u8(rng); }
+                    }
+                    for (int s = 0; s < 8; ++s) {
+                        auto & y = by[(size_t) (b * 8 + s)];
+                        y.d = (trial == 0) ? 0u : f32_to_f16(dist_sc(rng));
+                        y.s = 0x7FFFu;
+                        for (int k = 0; k < 32; ++k) {
+                            y.qs[k] = (trial == 1 || trial == 2) ? (int8_t) -128 : (int8_t) dist_i8(rng);
+                        }
+                    }
+                }
+                const float r_sc = moe_cpu_vec_dot_iq4_xs_q8_1_scalar(bx.data(), by.data(), nb);
+                if (can_avx2) {
+                    const float r_avx = moe_cpu_vec_dot_dispatch(
+                            MOE_CPU_QTYPE_IQ4_XS, bx.data(), by.data(), nb * 256, true);
+                    CHECK(float_ulp_diff(r_sc, r_avx) == 0u);
+                }
+            }
+        }
+        // IQ4_NL single-row AVX2 vs scalar
+        const int dims32[] = { 1, 2, 8 };
+        for (int nb : dims32) {
+            for (int trial = 0; trial < 8; ++trial) {
+                std::vector<moe_cpu_block_iq4_nl> bx((size_t) nb);
+                std::vector<moe_cpu_block_q8_1>   by((size_t) nb);
+                for (int b = 0; b < nb; ++b) {
+                    auto & blk = bx[(size_t) b];
+                    if (trial == 0) {
+                        std::memset(&blk, 0, sizeof(blk));
+                    } else if (trial == 1) {
+                        blk.d = f32_to_f16(2.0f);
+                        std::memset(blk.qs, 0x00, sizeof(blk.qs));
+                    } else if (trial == 2) {
+                        blk.d = f32_to_f16(-2.0f);
+                        std::memset(blk.qs, 0xFF, sizeof(blk.qs));
+                    } else if (trial == 3) {
+                        blk.d = 0x8015u;
+                        for (int k = 0; k < 16; ++k) { blk.qs[k] = (uint8_t) dist_u8(rng); }
+                    } else {
+                        blk.d = f32_to_f16(dist_sc(rng));
+                        for (int k = 0; k < 16; ++k) { blk.qs[k] = (uint8_t) dist_u8(rng); }
+                    }
+                    auto & y = by[(size_t) b];
+                    y.d = (trial == 0) ? 0u : f32_to_f16(dist_sc(rng));
+                    y.s = 0x7FFFu;
+                    for (int k = 0; k < 32; ++k) {
+                        y.qs[k] = (trial == 1 || trial == 2) ? (int8_t) -128 : (int8_t) dist_i8(rng);
+                    }
+                }
+                const float r_sc = moe_cpu_vec_dot_iq4_nl_q8_1_scalar(bx.data(), by.data(), nb);
+                if (can_avx2) {
+                    const float r_avx = moe_cpu_vec_dot_dispatch(
+                            MOE_CPU_QTYPE_IQ4_NL, bx.data(), by.data(), nb * 32, true);
+                    CHECK(float_ulp_diff(r_sc, r_avx) == 0u);
+                }
+            }
+        }
+        // Q5_K single-row AVX2 vs scalar
+        for (int nb : dims256) {
+            for (int trial = 0; trial < 8; ++trial) {
+                std::vector<moe_cpu_block_q5_K> bx((size_t) nb);
+                std::vector<moe_cpu_block_q8_1> by((size_t) nb * 8u);
+                for (int b = 0; b < nb; ++b) {
+                    auto & blk = bx[(size_t) b];
+                    if (trial == 0) {
+                        std::memset(&blk, 0, sizeof(blk));
+                    } else if (trial == 1) {
+                        blk.d    = f32_to_f16(1.5f);
+                        blk.dmin = f32_to_f16(0.5f);
+                        std::memset(blk.scales, 0xFF, sizeof(blk.scales));
+                        std::memset(blk.qh,     0xFF, sizeof(blk.qh));
+                        std::memset(blk.qs,     0xFF, sizeof(blk.qs));
+                    } else if (trial == 2) {
+                        blk.d = 0x001Fu; blk.dmin = 0x8013u;
+                        for (int k = 0; k < 12;  ++k) { blk.scales[k] = (uint8_t) dist_u8(rng); }
+                        for (int k = 0; k < 32;  ++k) { blk.qh[k]     = (uint8_t) dist_u8(rng); }
+                        for (int k = 0; k < 128; ++k) { blk.qs[k]     = (uint8_t) dist_u8(rng); }
+                    } else {
+                        blk.d = f32_to_f16(dist_sc(rng)); blk.dmin = f32_to_f16(dist_sc(rng));
+                        for (int k = 0; k < 12;  ++k) { blk.scales[k] = (uint8_t) dist_u8(rng); }
+                        for (int k = 0; k < 32;  ++k) { blk.qh[k]     = (uint8_t) dist_u8(rng); }
+                        for (int k = 0; k < 128; ++k) { blk.qs[k]     = (uint8_t) dist_u8(rng); }
+                    }
+                    for (int s = 0; s < 8; ++s) {
+                        auto & y = by[(size_t) (b * 8 + s)];
+                        y.d = (trial == 0) ? 0u : f32_to_f16(dist_sc(rng));
+                        y.s = 0x7FFFu;
+                        for (int k = 0; k < 32; ++k) {
+                            y.qs[k] = (trial == 1) ? (int8_t) -128 : (int8_t) dist_i8(rng);
+                        }
+                    }
+                }
+                const float r_sc = moe_cpu_vec_dot_q5_K_q8_1_scalar(bx.data(), by.data(), nb);
+                if (can_avx2) {
+                    const float r_avx = moe_cpu_vec_dot_dispatch(
+                            MOE_CPU_QTYPE_Q5_K, bx.data(), by.data(), nb * 256, true);
+                    CHECK(float_ulp_diff(r_sc, r_avx) == 0u);
+                }
+            }
+        }
+        // IQ4_XS multi-row strided GEMV + fused GLU (exercises 4-row batched AVX2+F16C kernel + tails)
+        const int gemv_rows[] = { 37, 64 };
+        const int gemv_cols[] = { 512, 2048 };
+        for (int nrows : gemv_rows) {
+            for (int ncols : gemv_cols) {
+                const size_t row_b  = moe_cpu_row_bytes_for_qtype(MOE_CPU_QTYPE_IQ4_XS, ncols);
+                const size_t stride = row_b + 64u;  // deliberately strided (non-contiguous)
+                std::vector<uint8_t> up_buf((size_t) nrows * stride, 0);
+                std::vector<uint8_t> gt_buf((size_t) nrows * stride, 0);
+                std::vector<moe_cpu_block_q8_1> y((size_t) (ncols / 32));
+                for (size_t i = 0; i < up_buf.size(); ++i) {
+                    up_buf[i] = (uint8_t) dist_u8(rng);
+                    gt_buf[i] = (uint8_t) dist_u8(rng);
+                }
+                for (int r = 0; r < nrows; ++r) {
+                    for (int b = 0; b < ncols / 256; ++b) {
+                        auto * bu = (moe_cpu_block_iq4_xs *) (up_buf.data() + (size_t) r * stride + (size_t) b * sizeof(moe_cpu_block_iq4_xs));
+                        auto * bg = (moe_cpu_block_iq4_xs *) (gt_buf.data() + (size_t) r * stride + (size_t) b * sizeof(moe_cpu_block_iq4_xs));
+                        bu->d = (r == 0) ? 0x001Fu : f32_to_f16(0.05f * dist_sc(rng));
+                        bg->d = (r == 1) ? 0x8027u : f32_to_f16(0.05f * dist_sc(rng));
+                        if (r == 4) {
+                            bu->d = f32_to_f16(1.25f);
+                            bu->scales_h = 0xFFFFu;
+                            std::memset(bu->scales_l, 0xFF, sizeof(bu->scales_l));
+                            std::memset(bu->qs, 0x00, sizeof(bu->qs));
+                        } else if (r == 5) {
+                            bg->d = f32_to_f16(-1.25f);
+                            bg->scales_h = 0xFFFFu;
+                            std::memset(bg->scales_l, 0xFF, sizeof(bg->scales_l));
+                            std::memset(bg->qs, 0x00, sizeof(bg->qs));
+                        }
+                    }
+                }
+                for (size_t s = 0; s < y.size(); ++s) {
+                    y[s].d = (s == 0) ? 0x0033u : f32_to_f16(0.1f * dist_sc(rng));
+                    y[s].s = 0x7FFFu;
+                    for (int k = 0; k < 32; ++k) {
+                        y[s].qs[k] = (s % 7 == 0) ? (int8_t) -128 : (int8_t) dist_i8(rng);
+                    }
+                }
+                std::vector<float> gemv_sc((size_t) nrows, 0.0f), gemv_ax((size_t) nrows, 0.0f);
+                std::vector<float> glu_sc((size_t) nrows, 0.0f),  glu_ax((size_t) nrows, 0.0f);
+                moe_cpu_gemv_rows(MOE_CPU_QTYPE_IQ4_XS, up_buf.data(), stride, y.data(), ncols, gemv_sc.data(), 0, nrows, false);
+                moe_cpu_gemv_rows(MOE_CPU_QTYPE_IQ4_XS, up_buf.data(), stride, y.data(), ncols, gemv_ax.data(), 0, nrows, can_avx2);
+                moe_cpu_gemv_glu_rows(MOE_CPU_QTYPE_IQ4_XS, up_buf.data(), stride, gt_buf.data(), stride,
+                                      y.data(), ncols, MOE_CPU_GLU_SWIGLU, 0.0f, glu_sc.data(), 0, nrows, false);
+                moe_cpu_gemv_glu_rows(MOE_CPU_QTYPE_IQ4_XS, up_buf.data(), stride, gt_buf.data(), stride,
+                                      y.data(), ncols, MOE_CPU_GLU_SWIGLU, 0.0f, glu_ax.data(), 0, nrows, can_avx2);
+                for (int r = 0; r < nrows; ++r) {
+                    CHECK(float_ulp_diff(gemv_sc[(size_t) r], gemv_ax[(size_t) r]) == 0u);
+                    CHECK(float_ulp_diff(glu_sc[(size_t) r],  glu_ax[(size_t) r])  == 0u);
+                }
+            }
+        }
+    }
+
     if (falsify) {
         // Intentional Release-active invariant break to prove non-vacuity under -DNDEBUG.
         const float broken = 1.0f;
@@ -1938,11 +2149,13 @@ static void test_wallstep_abba_oracle() {
         CHECK(std::fabs(oracle.last_avg_gpu_us() - 33000.0) < 1.0);
         CHECK(std::fabs(oracle.last_avg_cpu_us() - 23000.0) < 1.0);
 
-        // Candidate refinement in STEADY_ACTIVE updates live_pcie_q16 and clamps to [0.10, 0.90].
+        // Candidate refinement in STEADY_ACTIVE updates live_pcie_q16 and clamps to [0.00, 0.90].
         CHECK(oracle.set_cand_pcie_frac(0.40));
         CHECK(oracle.live_pcie_q16() == moe_cpu_pool_pcie_frac_to_q16(0.40));
+        CHECK(oracle.set_cand_pcie_frac(-0.05));
+        CHECK(std::fabs(oracle.cand_pcie_frac() - 0.0) < 1e-9);
         CHECK(oracle.set_cand_pcie_frac(0.02));
-        CHECK(std::fabs(oracle.cand_pcie_frac() - 0.10) < 1e-9);
+        CHECK(std::fabs(oracle.cand_pcie_frac() - 0.02) < 1e-9);
         CHECK(oracle.set_cand_pcie_frac(0.99));
         CHECK(std::fabs(oracle.cand_pcie_frac() - 0.90) < 1e-9);
     }
@@ -2413,7 +2626,7 @@ static void test_startup_micro_bench() {
     // Planner incorporates measured cpu_bench_gbs instead of blind 3.5*threads heuristic.
     {
         moe_cpu_pool_activation_input in{};
-        in.cfg                   = moe_cpu_pool_parse_config("auto", nullptr, nullptr, nullptr, 16);
+        in.cfg                   = moe_cpu_pool_parse_config("1", nullptr, nullptr, nullptr, 16);
         in.n_overflow_tables     = 32;
         in.vram_residency_frac   = 0.50;
         in.link_gbs              = 20.0;
@@ -3368,7 +3581,7 @@ static void test_fault_injection_env_parsing() {
     const moe_cpu_pool_config c_to = moe_cpu_pool_parse_config("1", "0.25", "4", "2048", 8, "1", "1", "timeout");
     CHECK(c_to.mode == MOE_CPU_POOL_FORCE && c_to.inject_fault == MOE_CPU_INJECT_TIMEOUT);
     const moe_cpu_pool_config c_in = moe_cpu_pool_parse_config(nullptr, nullptr, nullptr, nullptr, 8, nullptr, nullptr, "invalid");
-    CHECK(c_in.mode == MOE_CPU_POOL_OFF && c_in.inject_fault == MOE_CPU_INJECT_INVALID);
+    CHECK(c_in.mode == MOE_CPU_POOL_AUTO && c_in.inject_fault == MOE_CPU_INJECT_INVALID);
     const moe_cpu_pool_config c_ov = moe_cpu_pool_parse_config("auto", nullptr, nullptr, nullptr, 8, nullptr, nullptr, "overflow");
     CHECK(c_ov.mode == MOE_CPU_POOL_AUTO && c_ov.inject_fault == MOE_CPU_INJECT_OVERFLOW);
 
