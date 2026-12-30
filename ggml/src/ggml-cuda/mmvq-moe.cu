@@ -109,7 +109,9 @@ static __global__ void mul_mat_vec_q_moe(
         const int32_t * __restrict__ cpu_up_ids,
         const int32_t * __restrict__ cpu_gate_ids,
         const uint32_t cpu_ids_stride,
-        const uint32_t * __restrict__ cpu_fb_flag) {
+        const uint32_t * __restrict__ cpu_fb_flag,
+        const bool cpu_fb_up_pool_only = false,
+        const bool cpu_fb_gate_pool_only = false) {
     const void    * GGML_CUDA_RESTRICT vx  = vx_ptr;
     const void    * GGML_CUDA_RESTRICT vy  = vy_ptr;
     const int32_t * GGML_CUDA_RESTRICT ids = ids_ptr;
@@ -263,6 +265,12 @@ static __global__ void mul_mat_vec_q_moe(
                     primary_gate_id = ((const int32_t *) fusion.gate_ids)[channel_dst + token_idx * fusion.gate_ids_stride];
                 }
             }
+        }
+        // Phase 2d safety guard: on a partial L2 pool-backed table where slow-link CPU delegation
+        // may carry raw non-L2 expert ids (POOL_BIT == 0), never index cold_base with a raw id.
+        if ((cpu_fb_up_pool_only && enc_up >= 0 && (enc_up & MOE_CPU_ID_POOL_BIT) == 0) ||
+            (cpu_fb_gate_pool_only && use_gate && enc_gate >= 0 && (enc_gate & MOE_CPU_ID_POOL_BIT) == 0)) {
+            return;
         }
         if constexpr (has_fusion) {
             if (use_gate && enc_up < 0 && enc_gate >= 0) {
@@ -2675,7 +2683,8 @@ void mul_mat_vec_q_moe_launch(
                                 const ggml_cuda_mm_fusion_args_device & fus_a,
                                 const uint32_t ids_stride_a,
                                 const int32_t * cpu_up_ids_a, const int32_t * cpu_gate_ids_a,
-                                const uint32_t cpu_ids_stride_a, const uint32_t * fb_flag_a) {
+                                const uint32_t cpu_ids_stride_a, const uint32_t * fb_flag_a,
+                                const bool fb_up_pool_only_a = false, const bool fb_gate_pool_only_a = false) {
         constexpr int  RPB   = decltype(rpb_c)::value;
         constexpr bool CFUSE = decltype(fusion_c)::value;
         ggml_cuda_kernel_launch(mul_mat_vec_q_moe<type, RPB, CFUSE>, launch_params,
@@ -2685,7 +2694,8 @@ void mul_mat_vec_q_moe_launch(
             ncols_dst, ids_stride_a, nchannels_dst,
             cold_base, (uint32_t) n_res_cold, cold_channel_stride, cold_row_stride,
             cold_gate_base, (uint32_t) cold_gate_n_res, cold_gate_channel_stride, cold_gate_row_stride,
-            cpu_up_ids_a, cpu_gate_ids_a, cpu_ids_stride_a, fb_flag_a);
+            cpu_up_ids_a, cpu_gate_ids_a, cpu_ids_stride_a, fb_flag_a,
+            fb_up_pool_only_a, fb_gate_pool_only_a);
     };
     const auto launch = [&](auto rpb_c, auto fusion_c) {
         launch_raw(rpb_c, fusion_c, vx, vy, ids, fusion_k, ids_stride, nullptr, nullptr, 0u, nullptr);
@@ -2701,8 +2711,10 @@ void mul_mat_vec_q_moe_launch(
     // mul_mat_vec_q_moe with the 1-block mapped-memory publish and wait-and-accumulate kernels so
     // host AVX2/scalar workers compute CPU-delegated misses concurrently with GPU VRAM-hit experts.
     moe_cpu_pool_launch_ctx cpu_lctx{};
-    const int32_t * cpu_fb_up_ids   = nullptr;
-    const int32_t * cpu_fb_gate_ids = nullptr;
+    const int32_t * cpu_fb_up_ids       = nullptr;
+    const int32_t * cpu_fb_gate_ids     = nullptr;
+    bool            cpu_fb_up_pool_only = false;
+    bool            cpu_fb_gate_pool_only = false;
     if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K ||
                   type == GGML_TYPE_Q8_0 || type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ2_S ||
                   type == GGML_TYPE_IQ4_XS || type == GGML_TYPE_IQ4_NL) {
@@ -2761,8 +2773,10 @@ void mul_mat_vec_q_moe_launch(
                             fusion.glu_limit,
                             (void *) stream);
                     if (cpu_lctx.active) {
-                        cpu_fb_up_ids   = up_desc.cpu_ids_dev;
-                        cpu_fb_gate_ids = expect_glu ? gate_desc.cpu_ids_dev : nullptr;
+                        cpu_fb_up_ids         = up_desc.cpu_ids_dev;
+                        cpu_fb_gate_ids       = expect_glu ? gate_desc.cpu_ids_dev : nullptr;
+                        cpu_fb_up_pool_only   = (up_desc.pool_base != nullptr && up_desc.pool_slots > 0 && up_desc.pool_slots < up_desc.n_experts);
+                        cpu_fb_gate_pool_only = expect_glu && (gate_desc.pool_base != nullptr && gate_desc.pool_slots > 0 && gate_desc.pool_slots < gate_desc.n_experts);
                     }
                 }
             }
@@ -2815,7 +2829,8 @@ void mul_mat_vec_q_moe_launch(
                 const uint32_t cpu_ids_stride_fb = (uint32_t) nchannels_dst;
                 const auto launch_fb = [&](auto rpb_c, auto fusion_c) {
                     launch_raw(rpb_c, fusion_c, vx, vy, ids, fusion_k, ids_stride,
-                               cpu_fb_up_ids, cpu_fb_gate_ids, cpu_ids_stride_fb, fb_flag);
+                               cpu_fb_up_ids, cpu_fb_gate_ids, cpu_ids_stride_fb, fb_flag,
+                               cpu_fb_up_pool_only, cpu_fb_gate_pool_only);
                 };
                 const auto launch_fb_rpb = [&](auto rpb_c) {
                     if (has_fusion) {

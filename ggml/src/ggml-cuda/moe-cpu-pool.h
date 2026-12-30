@@ -99,6 +99,9 @@ bool moe_cpu_pool_l2_only();
 // True iff MOE_CPU_MISS_POOL_DEVREMAP is enabled (default true: GPU devremap L2-miss partitioning).
 bool moe_cpu_pool_devremap_enabled();
 
+// True iff diagnostic MOE_CPU_MISS_POOL_INJECT_FAULT is armed (timeout/invalid/overflow).
+bool moe_cpu_pool_inject_fault_active();
+
 // True iff CPU-miss pool is currently active (and non-faulted) on `device`.
 bool moe_cpu_pool_device_active(int device);
 

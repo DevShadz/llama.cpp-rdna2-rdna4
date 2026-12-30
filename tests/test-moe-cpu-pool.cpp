@@ -428,6 +428,14 @@ static void test_planner_and_calibrator() {
 
         const moe_cpu_pool_config ccap = moe_cpu_pool_parse_config("1", nullptr, "300", nullptr, 20);
         CHECK(ccap.threads == 256 && ccap.threads_explicit);
+
+        // Physical-core auto-thread cap (explicit MOE_CPU_MISS_POOL_THREADS still overrides).
+        const moe_cpu_pool_config cphys8  = moe_cpu_pool_parse_config(nullptr, nullptr, nullptr, nullptr, 16, nullptr, nullptr, nullptr, 8);
+        CHECK(cphys8.threads == 8 && !cphys8.threads_explicit);
+        const moe_cpu_pool_config cphys16 = moe_cpu_pool_parse_config(nullptr, nullptr, nullptr, nullptr, 16, nullptr, nullptr, nullptr, 16);
+        CHECK(cphys16.threads == 12 && !cphys16.threads_explicit);
+        const moe_cpu_pool_config cphys_ovr = moe_cpu_pool_parse_config(nullptr, nullptr, "12", nullptr, 16, nullptr, nullptr, nullptr, 8);
+        CHECK(cphys_ovr.threads == 12 && cphys_ovr.threads_explicit);
     }
 
     // Activation: dormant at 100%-VRAM / hit_rate >= 99% / kill switch / low commit / unsupported IQ3_S.

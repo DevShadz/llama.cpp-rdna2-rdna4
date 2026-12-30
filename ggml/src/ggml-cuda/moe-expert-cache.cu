@@ -854,6 +854,7 @@ static pool_layout_verdict_t g_pool_layout_verdict;
 // L1 VRAM arena per-layer marginal-mass-per-byte slot sizing (default-on; MOE_EXPERT_CACHE_SIZING=0 = uniform)
 // and eager decode/MTP cross-token routing dedup (opt-in; MOE_EXPERT_CACHE_DEDUP=1, 0 = raw per-entry loop).
 bool    g_arena_sizing      = moe_cache_sizing_default;
+bool    g_cache_pool_sizing = true;
 // #11c: lift the legacy n_experts - 1 planner cap and allow deterministic cold-tail slot donations
 // to graduate full-residency identity layers.  Default ON; PROMOTE_ID=0 restores the legacy cap.
 bool    g_sizing_promote_id = moe_cache_promote_id_default;
@@ -2549,6 +2550,7 @@ void parse_env() {
     }
     g_slots_hint  = env_int("MOE_EXPERT_CACHE_SLOTS",   0);
     g_arena_sizing = env_int("MOE_EXPERT_CACHE_SIZING", moe_cache_sizing_default ? 1 : 0) != 0;
+    g_cache_pool_sizing = env_int("MOE_EXPERT_CACHE_POOL_SIZING", 1) != 0;
     g_sizing_promote_id = env_int("MOE_EXPERT_CACHE_SIZING_PROMOTE_ID", moe_cache_promote_id_default ? 1 : 0) != 0;
     {
         const char * e = getenv("MOE_EXPERT_CACHE_SIZING_PROMOTE_MAX_LOSS_PP");
@@ -9106,13 +9108,14 @@ static cudaError_t fill_slot_from_host(table_t & t, void * dst, size_t expert, c
 moe_cache_alias access_locked(table_t & t, int32_t expert, void * stream,
                               const int32_t * protect = nullptr, int n_protect = 0,
                               bool * out_cold = nullptr,
-                              decode_prefetch_ctx_t * prefetch = nullptr) {
+                              decode_prefetch_ctx_t * prefetch = nullptr,
+                              bool cpu_host_cold_ok = false) {
     if (stream != nullptr) {
         t.last_compute_stream = stream;
     }
     // The cold read indexes the host master with the table's own host geometry (`moe_cache_get_cold`
     // returns the per-expert and per-row strides), so a Phase 3 slice is servable in place too.
-    const bool cold_ok = table_cold_ok(t) || pool_cold_slot_locked(t, expert) >= 0;
+    const bool cold_ok = table_cold_ok(t) || pool_cold_slot_locked(t, expert) >= 0 || cpu_host_cold_ok;
     const auto is_protected = [&](int32_t e) {
         for (int i = 0; i < n_protect; i++) {
             if (protect[i] == e) {
@@ -9220,7 +9223,10 @@ moe_cache_alias access_locked(table_t & t, int32_t expert, void * stream,
         }
         if (reject) {
             if (t.host_dev == nullptr) {
-                pool_cold_touch_and_fence_locked(t, expert, pool_cold_slot_locked(t, expert));
+                const int ps = pool_cold_slot_locked(t, expert);
+                if (ps >= 0) {
+                    pool_cold_touch_and_fence_locked(t, expert, ps);
+                }
             }
             g_cold_admits++;
             g_acc_colds++;
@@ -12488,6 +12494,7 @@ void alloc_all_locked() {
             int  n_exp           = -1;
             int  max_band_tok    = MMVQ_MAX_BATCH_SIZE;
             bool needs_rep_guard = false;
+            bool pool_cold_backed = g_cache_pool_sizing && g_pool_cold && !g_gtt_arena;
             std::vector<int64_t> dbytes((size_t) n_dev_plan, 0);
             for (table_t & t : g_tables) {
                 if (t.allocated || t.layer != layer || t.device < 0 || t.device >= n_dev_plan) {
@@ -12506,6 +12513,9 @@ void alloc_all_locked() {
                 }
                 if (!table_cold_ok(t) && !pool_covers_table_peek_locked(t)) {
                     needs_rep_guard = true;
+                }
+                if (t.host == nullptr) {
+                    pool_cold_backed = false;
                 }
             }
             if (n_exp <= 0) {
@@ -12526,11 +12536,20 @@ void alloc_all_locked() {
             const int uni_s = layer_slots[layer];
             int min_s = uni_s;
             if (needs_rep_guard) {
-                // Non-cold-backed table: never drop below the full device decode/verify band (`max_band_tok * max_k`),
-                // and never halve below `uni_s` when `uni_s` is already tighter than the band, so `decline_all`
-                // stays 0 whenever legacy uniform had `decline_all == 0`.
-                const int band_floor = max_band_tok * max_k;
-                min_s = (int) moe_cache_min_i64((int64_t) uni_s, (int64_t) band_floor);
+                if (pool_cold_backed) {
+                    // Pool-backed table: decode misses resolve through L2 pool or slow-link host-RAM CPU pool,
+                    // so relax the prefill-band floor to 2*max_k..80 to unlock marginal-mass redistribution
+                    // and 256/256 identity graduation.
+                    const int pool_floor = (int) moe_cache_max_i64(
+                            (int64_t) max_k * 2, moe_cache_min_i64(80, (int64_t) uni_s / 2));
+                    min_s = (int) moe_cache_min_i64((int64_t) uni_s, (int64_t) pool_floor);
+                } else {
+                    // Non-cold-backed table: never drop below the full device decode/verify band (`max_band_tok * max_k`),
+                    // and never halve below `uni_s` when `uni_s` is already tighter than the band, so `decline_all`
+                    // stays 0 whenever legacy uniform had `decline_all == 0`.
+                    const int band_floor = max_band_tok * max_k;
+                    min_s = (int) moe_cache_min_i64((int64_t) uni_s, (int64_t) band_floor);
+                }
             } else {
                 // Cold-backed / covering-pool layer: line-13852 representability decline is bypassed.
                 min_s = (int) moe_cache_min_i64(
@@ -13093,7 +13112,7 @@ void alloc_all_locked() {
     }
 }
 
-static int cpu_pool_table_max_jobs_locked(const table_t & t, int64_t n_tok) {
+static int cpu_pool_table_max_jobs_locked(const table_t & t, int64_t n_tok, int64_t n_used = 0) {
     const size_t hb = t.host_bytes > 0 ? t.host_bytes : t.expert_bytes;
     int64_t ncols_s = t.ne0;
     int64_t nrows_s = 0;
@@ -13113,8 +13132,14 @@ static int cpu_pool_table_max_jobs_locked(const table_t & t, int64_t n_tok) {
     // Conservative `shared_x_across_slots = false`: `nchannels_y` is not known at partition time,
     // so bounding by `X_BUF_BYTES / x_row_bytes` guarantees planner_cap <= publisher_cap for ALL
     // `nchannels_y >= 1` (including broadcast MUL_MAT_ID with `nchannels_y > 1`).
-    return moe_cpu_pool_max_jobs_for_shape(
-            ncols_s, nrows_s, n_tok, /*shared_x_across_slots=*/false, /*for_glu_pair_lane=*/!is_down);
+    // Exact union bound: when every active lane fits inside `full_cap` (e.g. Qwen4-35B decode
+    // n_used=8, n_tok=1 <= 10), even the gate+up union fits without halving.
+    const int full_cap = moe_cpu_pool_max_jobs_for_shape(
+            ncols_s, nrows_s, n_tok, /*shared_x_across_slots=*/false, /*for_glu_pair_lane=*/false);
+    if (is_down || (n_used > 0 && n_used * n_tok <= (int64_t) full_cap)) {
+        return full_cap;
+    }
+    return full_cap / 2;
 }
 
 // Shared Phase 1 CPU-miss partition helper (used by both moe_cache_update_host and devremap_submirror_repair_batch).
@@ -13137,7 +13162,7 @@ static bool cpu_pool_partition_table_locked(
     if (!moe_cpu_pool_qtype_supported(qt)) {
         return false;
     }
-    const int    max_cpu   = cpu_pool_table_max_jobs_locked(t, n_tok);
+    const int    max_cpu   = cpu_pool_table_max_jobs_locked(t, n_tok, n_used);
     const double pcie_frac = moe_cpu_pool_get_pcie_frac(t.device);
     if (max_cpu <= 0 || pcie_frac >= 1.0 || !moe_cpu_pool_stream_ready(t.device, stream)) {
         int64_t vram_hits = 0;
@@ -15118,6 +15143,7 @@ bool moe_cache_rearm() {
                 bool   asked_less = false;
                 int    max_band_tok = MMVQ_MAX_BATCH_SIZE;
                 bool   needs_rep_guard = false;
+                bool   pool_cold_backed = g_cache_pool_sizing && g_pool_cold && !g_gtt_arena;
                 std::vector<int64_t> dbytes((size_t) n_dev_plan, 0);
                 for (int idx : ids) {
                     table_t & t = g_tables[idx];
@@ -15137,6 +15163,9 @@ bool moe_cache_rearm() {
                     }
                     if (!table_cold_ok(t) && !pool_covers_table_peek_locked(t)) {
                         needs_rep_guard = true;
+                    }
+                    if (t.host == nullptr) {
+                        pool_cold_backed = false;
                     }
                     if (g_size_avail[t.device] == 0 || g_size_request[t.device] == 0) {
                         all_slab = false;
@@ -15158,9 +15187,12 @@ bool moe_cache_rearm() {
                 }
                 int min_rep_floor = 0;
                 if (needs_rep_guard) {
-                    const int64_t band_floor = (int64_t) max_band_tok * (int64_t) max_k;
+                    const int64_t raw_floor = pool_cold_backed
+                        ? moe_cache_max_i64((int64_t) max_k * 2,
+                                            moe_cache_min_i64(80, (int64_t) (cur_slots > 0 ? cur_slots / 2 : 80)))
+                        : (int64_t) max_band_tok * (int64_t) max_k;
                     const int max_shrink = n_exp > 1 ? n_exp - 1 : n_exp;
-                    min_rep_floor = (int) (band_floor < (int64_t) max_shrink ? band_floor : (int64_t) max_shrink);
+                    min_rep_floor = (int) (raw_floor < (int64_t) max_shrink ? raw_floor : (int64_t) max_shrink);
                     if (min_rep_floor < 1) {
                         min_rep_floor = 1;
                     }
@@ -22600,6 +22632,7 @@ struct moe_devremap_jobs {
     uint32_t        cpu_pcie_q16[MOE_DEVREMAP_MAX_JOBS]; // fallback fixed-point pcie_frac in [0..65536]
     const uint32_t * cpu_pcie_q16_dev;                   // live coherent mapped live_pcie_q16 (nullptr => use cpu_pcie_q16[j])
     uint8_t         cpu_is_pool[MOE_DEVREMAP_MAX_JOBS];  // 1 when L2 pool-backed (ps = slot - vram_slots), 0 when pinned host master
+    uint8_t         cpu_host_miss_ok[MOE_DEVREMAP_MAX_JOBS]; // 1 when slow-link CPU pool may handle slot < 0 directly from host RAM
 };
 
 static __device__ __forceinline__ uint32_t moe_devremap_load_u32_sys(const uint32_t * ptr) {
@@ -22660,6 +22693,9 @@ static __global__ void moe_cache_remap_kernel(const int32_t * __restrict__ ids, 
                 atomicOr(&s_flags, MOE_DEVREMAP_BAD_BIT);
             }
             slot  = jobs.map[j][0];
+            if (slot < 0) {
+                slot = 0;
+            }
             lag_e = 0;
         }
         jobs.lag[j][i] = lag_e;
@@ -22677,25 +22713,39 @@ static __global__ void moe_cache_remap_kernel(const int32_t * __restrict__ ids, 
         __syncthreads();
         if (threadIdx.x == 0) {
             const int32_t  vram_slots = jobs.vram_slots[j];
-            const bool     clean      = (s_flags & (MOE_DEVREMAP_MISS_BIT | MOE_DEVREMAP_BAD_BIT)) == 0;
+            const bool     bad        = (s_flags & MOE_DEVREMAP_BAD_BIT) != 0;
+            const bool     had_miss   = (s_flags & MOE_DEVREMAP_MISS_BIT) != 0;
             const uint32_t raw_q16    = (jobs.cpu_pcie_q16_dev != nullptr)
                 ? moe_devremap_load_u32_sys(jobs.cpu_pcie_q16_dev)
                 : jobs.cpu_pcie_q16[j];
             const uint32_t live_q16   = raw_q16 > 65536u ? 65536u : raw_q16;
-            if (clean && live_q16 < 65536u) {
+            const bool     host_ok    = !bad && had_miss && jobs.cpu_host_miss_ok[j] != 0 && live_q16 == 0u;
+            int n_host_miss = 0;
+            if (host_ok) {
+                for (int k = 0; k < n; ++k) {
+                    if (s_slot[k] < 0) {
+                        ++n_host_miss;
+                    }
+                }
+            }
+            const bool handle_host = host_ok && n_host_miss > 0 && n_host_miss <= jobs.cpu_max_jobs[j];
+            if ((!bad && !had_miss && live_q16 < 65536u) || handle_host) {
                 int n_cold = 0;
                 for (int k = 0; k < n; ++k) {
                     if (s_slot[k] >= vram_slots) {
                         ++n_cold;
                     }
                 }
-                const int  target_cpu = moe_devremap_target_cpu_from_q16(
-                        n_cold, jobs.cpu_max_jobs[j], live_q16);
-                const bool is_pool = jobs.cpu_is_pool[j] != 0;
-                int taken = 0;
+                const int  rem_budget = jobs.cpu_max_jobs[j] - (handle_host ? n_host_miss : 0);
+                const int  target_l2  = moe_devremap_target_cpu_from_q16(n_cold, rem_budget, live_q16);
+                const bool is_pool    = jobs.cpu_is_pool[j] != 0;
+                int taken_l2 = 0;
                 for (int k = 0; k < n; ++k) {
                     const int32_t orig_slot = s_slot[k];
-                    if (orig_slot >= vram_slots && taken < target_cpu) {
+                    if (handle_host && orig_slot < 0) {
+                        s_slot[k] = -1;
+                        s_cpu[k]  = s_raw[k];   // raw expert id (no POOL_BIT) -> CPU reads desc.up_host directly
+                    } else if (orig_slot >= vram_slots && taken_l2 < target_l2) {
                         const int32_t raw_e = s_raw[k];
                         s_slot[k] = -1;
                         if (is_pool) {
@@ -22707,10 +22757,13 @@ static __global__ void moe_cache_remap_kernel(const int32_t * __restrict__ ids, 
                         } else {
                             s_cpu[k] = raw_e;
                         }
-                        ++taken;
+                        ++taken_l2;
                     } else {
                         s_cpu[k] = -1;
                     }
+                }
+                if (handle_host) {
+                    s_flags &= ~MOE_DEVREMAP_MISS_BIT;
                 }
             } else {
                 for (int k = 0; k < n; ++k) {
@@ -22751,6 +22804,14 @@ static bool g_devremap_batch = [] {
 // and inline miss repair on sub-mirror tables; 0 restores exact r574 eager behavior.
 static bool g_devremap_submirror = [] {
     const char * e = getenv("GGML_MOE_DEVREMAP_SUBMIRROR");
+    return e == nullptr || atoi(e) != 0;
+}();
+static bool g_devremap_cpu_host_miss = [] {
+    const char * e = getenv("MOE_CPU_MISS_POOL_DEVREMAP_HOST");
+    return e == nullptr || atoi(e) != 0;
+}();
+static bool g_devremap_cpu_async = [] {
+    const char * e = getenv("MOE_CPU_MISS_POOL_DEVREMAP_ASYNC");
     return e == nullptr || atoi(e) != 0;
 }();
 static int64_t g_devremap_calls = 0;
@@ -22957,9 +23018,15 @@ static bool devremap_prep_locked(table_t & t, void * stream) {
             acc_data = t.dedup_used.data();
             acc_n    = (int) t.dedup_used.size();
         }
+        const bool cpu_host_cold_ok = g_devremap_cpu_host_miss && !table_cold_ok(t) &&
+                                      t.host != nullptr && t.n_slices == 0 && !t.identity &&
+                                      t.cpu_ids_dev != nullptr &&
+                                      moe_cpu_pool_device_active(t.device) &&
+                                      moe_cpu_pool_get_pcie_frac(t.device) == 0.0 &&
+                                      !moe_cpu_pool_inject_fault_active();
         for (int i = 0; i < acc_n; i++) {
             bool cold = false;
-            (void) access_locked(t, acc_data[i], stream, acc_data, acc_n, &cold);
+            (void) access_locked(t, acc_data[i], stream, acc_data, acc_n, &cold, nullptr, cpu_host_cold_ok);
         }
         if (t.fill_failed || t.arena == nullptr || t.slots <= 0) {
             return false;
@@ -23463,9 +23530,10 @@ bool moe_cache_remap_dev(const ggml_tensor * weight, const ggml_tensor * weight_
         jobs.cpu_ids[j]      = nullptr;
         jobs.vram_slots[j]   = u.slots;
         jobs.cpu_max_jobs[j] = 0;
-        jobs.cpu_pcie_q16[j] = 65536u;
-        jobs.cpu_is_pool[j]  = 0;
-        cpu_kernel_wrote[j]  = false;
+        jobs.cpu_pcie_q16[j]     = 65536u;
+        jobs.cpu_is_pool[j]      = 0;
+        jobs.cpu_host_miss_ok[j] = 0;
+        cpu_kernel_wrote[j]      = false;
         if (n_tok > 4) {
             if (u.cpu_ids_dev != nullptr && u.cpu_ids_dirty) {
                 (void) cudaMemsetAsync(u.cpu_ids_dev, 0xFF, (size_t) u.cpu_ids_cap * sizeof(int32_t), s);
@@ -23476,17 +23544,20 @@ bool moe_cache_remap_dev(const ggml_tensor * weight, const ggml_tensor * weight_
             !u.identity && u.host != nullptr && u.n_slices == 0 && u.slots > 0) {
             const moe_cpu_qtype qt = moe_cpu_pool_qtype_from_ggml(u.wtype);
             if (moe_cpu_pool_qtype_supported(qt)) {
-                const int    max_cpu   = cpu_pool_table_max_jobs_locked(u, n_tok);
+                const int    max_cpu   = cpu_pool_table_max_jobs_locked(u, n_tok, n_used);
                 const double pcie_frac = moe_cpu_pool_get_pcie_frac(u.device);
                 // P2-1: mask experts to CPU strictly when this stream has a live mapped doorbell page
                 // (live_q16_dev != nullptr); never fall back to static pcie_frac < 1.0 masking here.
                 if (max_cpu > 0 && live_q16_dev != nullptr) {
-                    jobs.cpu_ids[j]      = u.cpu_ids_dev;
-                    jobs.vram_slots[j]   = u.slots;
-                    jobs.cpu_max_jobs[j] = max_cpu;
-                    jobs.cpu_pcie_q16[j] = moe_cpu_pool_pcie_frac_to_q16(pcie_frac);
-                    jobs.cpu_is_pool[j]  = table_cold_ok(u) ? 0 : 1;
-                    cpu_kernel_wrote[j]  = true;
+                    jobs.cpu_ids[j]          = u.cpu_ids_dev;
+                    jobs.vram_slots[j]       = u.slots;
+                    jobs.cpu_max_jobs[j]     = max_cpu;
+                    jobs.cpu_pcie_q16[j]     = moe_cpu_pool_pcie_frac_to_q16(pcie_frac);
+                    jobs.cpu_is_pool[j]      = table_cold_ok(u) ? 0 : 1;
+                    jobs.cpu_host_miss_ok[j] = (g_devremap_cpu_host_miss && submirror && jobs.cpu_is_pool[j] != 0 &&
+                                                !moe_cpu_pool_inject_fault_active() && u.host != nullptr &&
+                                                pcie_frac == 0.0) ? 1 : 0;
+                    cpu_kernel_wrote[j]      = true;
                 }
             }
         }
@@ -23527,7 +23598,21 @@ bool moe_cache_remap_dev(const ggml_tensor * weight, const ggml_tensor * weight_
     if (cudaGetLastError() != cudaSuccess) {
         return decline();
     }
-    if (!submirror) {
+    bool async_cpu_submirror = false;
+    if (submirror && g_devremap_cpu_async && n_tok == 1 && live_q16_dev != nullptr &&
+            moe_cpu_pool_get_pcie_frac(device) == 0.0 && n_jobs > 0) {
+        async_cpu_submirror = true;
+        for (int j = 0; j < n_jobs; j++) {
+            if (jobs.cpu_host_miss_ok[j] == 0 || n > jobs.cpu_max_jobs[j]) {
+                async_cpu_submirror = false;
+                break;
+            }
+        }
+    }
+    if (!submirror || async_cpu_submirror) {
+        if (async_cpu_submirror) {
+            g_devremap_submirror_hits++;
+        }
         if (!use_flag) {
             for (int j = 0; j < n_jobs; j++) {
                 (void) cudaEventRecord(g_tables[job_id[j]].dr_lag_ev, s);

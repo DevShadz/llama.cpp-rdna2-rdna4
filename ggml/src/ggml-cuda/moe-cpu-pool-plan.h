@@ -407,10 +407,14 @@ static inline moe_cpu_pool_config moe_cpu_pool_parse_config(
         int          detected_cores,
         const char * env_l2_only = nullptr,
         const char * env_devremap = nullptr,
-        const char * env_inject_fault = nullptr) noexcept {
+        const char * env_inject_fault = nullptr,
+        int          detected_physical_cores = 0) noexcept {
     moe_cpu_pool_config cfg{};
     cfg.mode     = MOE_CPU_POOL_AUTO;
     cfg.threads  = moe_cpu_pool_default_threads(detected_cores);
+    if (detected_physical_cores > 0 && cfg.threads > detected_physical_cores) {
+        cfg.threads = detected_physical_cores;
+    }
     cfg.l2_only  = true;
     cfg.devremap = true;
     cfg.inject_fault = moe_cpu_pool_parse_inject_fault(env_inject_fault);

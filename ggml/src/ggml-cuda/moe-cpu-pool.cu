@@ -27,6 +27,16 @@ static_assert(MOE_CPU_POOL_COMPILED_AVX2 == 1,
 #include <thread>
 #include <vector>
 
+#if defined(_WIN32) && !defined(GGML_IS_DEVICE_COMPILE) && !defined(__HIP_DEVICE_COMPILE__)
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  include <windows.h>
+#endif
+
 #if defined(_WIN32) && defined(GGML_USE_HIP)
 void ggml_cuda_win32_flush_active_comm(int kind);
 #endif
@@ -1062,6 +1072,41 @@ static void win32_atexit_abort_only() noexcept {
 }
 #endif
 
+static int detect_physical_cores() noexcept {
+#if defined(_WIN32) && !defined(GGML_IS_DEVICE_COMPILE) && !defined(__HIP_DEVICE_COMPILE__) && \
+    (_WIN32_WINNT >= 0x0601) && !defined(__MINGW64__)
+    const unsigned hc = std::thread::hardware_concurrency();
+    const int fallback = hc > 0u ? (hc <= 4u ? (int) hc : (int) (hc / 2u)) : 0;
+    DWORD buffer_size = 0;
+    if (!GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &buffer_size)) {
+        if (GetLastError() != ERROR_INSUFFICIENT_BUFFER) {
+            return fallback;
+        }
+    }
+    std::vector<char> buffer(buffer_size);
+    if (!GetLogicalProcessorInformationEx(
+            RelationProcessorCore,
+            reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buffer.data()),
+            &buffer_size)) {
+        return fallback;
+    }
+    int num_physical_cores = 0;
+    PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX info =
+            reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buffer.data());
+    while (buffer_size > 0) {
+        if (info->Relationship == RelationProcessorCore) {
+            num_physical_cores += (int) info->Processor.GroupCount;
+        }
+        buffer_size -= info->Size;
+        info = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(
+                reinterpret_cast<char *>(info) + info->Size);
+    }
+    return num_physical_cores > 0 ? num_physical_cores : fallback;
+#else
+    return 0;
+#endif
+}
+
 static const moe_cpu_pool_config & get_env_config() {
     static const moe_cpu_pool_config cfg = []() {
         const unsigned hc = std::thread::hardware_concurrency();
@@ -1074,7 +1119,8 @@ static const moe_cpu_pool_config & get_env_config() {
                 cores,
                 std::getenv("MOE_CPU_MISS_POOL_L2_ONLY"),
                 std::getenv("MOE_CPU_MISS_POOL_DEVREMAP"),
-                std::getenv("MOE_CPU_MISS_POOL_INJECT_FAULT"));
+                std::getenv("MOE_CPU_MISS_POOL_INJECT_FAULT"),
+                detect_physical_cores());
     }();
     return cfg;
 }
@@ -1706,6 +1752,10 @@ bool moe_cpu_pool_l2_only() {
 
 bool moe_cpu_pool_devremap_enabled() {
     return get_env_config().devremap;
+}
+
+bool moe_cpu_pool_inject_fault_active() {
+    return get_env_config().inject_fault != MOE_CPU_INJECT_NONE;
 }
 
 bool moe_cpu_pool_any_active() {
