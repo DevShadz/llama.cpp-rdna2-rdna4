@@ -1541,7 +1541,6 @@ int64_t                             g_dec_fuse_mixed  = 0;
 // have taken theirs) minus `g_reserve_mib`, so it cannot over-commit and `--fit` does not need to know
 int64_t                             g_reserve_mib     = 1024;
 int64_t                             g_reserve_mib_dev[GGML_CUDA_MAX_DEVICES] = {};
-bool                                g_reserve_explicit = false;
 bool                                g_reserve_dev_explicit[GGML_CUDA_MAX_DEVICES] = {};
 
 struct moe_dev_policy_t {
@@ -2652,18 +2651,15 @@ void parse_env() {
         const char * er = getenv("MOE_EXPERT_CACHE_RESERVE_MIB");
         const int n = parse_env_csv_i64(er, tmp, GGML_CUDA_MAX_DEVICES, 0);
         if (n == 1) {
-            g_reserve_mib      = tmp[0];
-            g_reserve_explicit = true;
+            g_reserve_mib = tmp[0];
         } else if (n > 1) {
-            g_reserve_mib      = tmp[0];
-            g_reserve_explicit = true;
+            g_reserve_mib = tmp[0];
             for (int d = 0; d < n; ++d) {
                 g_reserve_mib_dev[d]      = tmp[d];
                 g_reserve_dev_explicit[d] = true;
             }
         } else {
-            g_reserve_mib      = 1024;
-            g_reserve_explicit = false;
+            g_reserve_mib = 1024;
         }
     }
     // Auto floor (opt-in): below this total arena the fixed per-op cost outweighs the CPU bytes it
@@ -13024,9 +13020,9 @@ void alloc_all_locked() {
                 moe_dev_policy_t pol;
                 if (g_asym_policy && link_gbs > 0.0 && link_gbs < g_slow_link_gbs) {
                     pol.admit      = 3;   // high-friction LFU + hysteresis over slow/USB4 link
-                    pol.touch      = 4;
-                    pol.hysteresis = 2;
-                    pol.period     = 64;
+                    pol.touch      = 8;
+                    pol.hysteresis = 4;
+                    pol.period     = 96;
                 } else if (g_asym_policy && link_gbs >= g_slow_link_gbs) {
                     pol.admit      = 2;   // fast-adapting touch LFRU over internal PCIe
                     pol.touch      = 2;

@@ -1965,7 +1965,9 @@ bool moe_cpu_pool_configure_device(
         }
     }
 
-    const bool use_oracle = (cfg.mode == MOE_CPU_POOL_AUTO && !cfg.pcie_frac_explicit);
+    const bool is_slow_cpu_win = (link_gbs > 0.0 && link_gbs < in.thr.slow_link_gbs &&
+                                  (bench_gbs <= 0.0 || bench_gbs >= 1.5 * link_gbs));
+    const bool use_oracle = (cfg.mode == MOE_CPU_POOL_AUTO && !cfg.pcie_frac_explicit && !is_slow_cpu_win);
 
     std::lock_guard<std::mutex> lk(st.mu);
     if (!ensure_device_ready_locked(device, st, plan.worker_threads)) {
@@ -1996,7 +1998,7 @@ bool moe_cpu_pool_configure_device(
     if (!was_active) {
         // When the AUTO wall-step oracle is active, calibrator runs with force_cpu_on=true so
         // only the wall-step oracle decides DMA-only stand-down (single authority).
-        st.calibrator.configure(plan, link_gbs, /*force_cpu_on=*/(cfg.mode == MOE_CPU_POOL_FORCE || use_oracle));
+        st.calibrator.configure(plan, link_gbs, /*force_cpu_on=*/(cfg.mode == MOE_CPU_POOL_FORCE || use_oracle || is_slow_cpu_win));
         st.oracle.configure(use_oracle, plan.initial_pcie_frac, in.thr.batch_dma_max_rows, bench_gbs, link_gbs);
         st.oracle_active.store(use_oracle, std::memory_order_release);
         st.oracle_steady_dma_only.store(false, std::memory_order_release);
