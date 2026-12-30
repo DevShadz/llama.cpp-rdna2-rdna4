@@ -7,15 +7,19 @@ struct ggml_cuda_ple_conv_match {
     const ggml_tensor * state = nullptr;   // [H, C] F32 contiguous (H = (K-1)*dil)
     const ggml_tensor * concat = nullptr;  // [T+H, C]
     const ggml_tensor * w = nullptr;
-    ggml_tensor * out = nullptr;           // silu output [C, T]
+    ggml_tensor * out = nullptr;           // silu output [C, T] (or add2 output when add2_idx >= 0)
     int64_t C = 0, T = 0, H = 0, K = 0, dil = 0, tail_from = 0;
     // the graph's conv-state update overwrites `state` before the first tap: the tail writer fills the whole concat and
     // the conv reads its window from the concat (the same values)
     bool from_concat = false;
     int starts[8] = {0};
+    int add2_idx = -1;                     // final ADD(hidden, ADD(gated, conv_out)) when folded, else -1
+    const ggml_tensor * gated = nullptr;   // [n_embd, hc, T] F32 contiguous
+    const ggml_tensor * hidden = nullptr;  // [n_embd, hc, T] F32 contiguous
 };
 bool ggml_cuda_ple_conv_match_at_concat(const ggml_cgraph * cgraph, int i, ggml_cuda_ple_conv_match & m);
 bool ggml_cuda_ple_conv_match_at_tap(const ggml_cgraph * cgraph, int i, ggml_cuda_ple_conv_match & m);
 void ggml_cuda_ple_conv_write_tail(ggml_backend_cuda_context & ctx, const ggml_cuda_ple_conv_match & m);
 void ggml_cuda_ple_conv_direct(ggml_backend_cuda_context & ctx, const ggml_cuda_ple_conv_match & m);
+int  ggml_cuda_ple_gate_norm_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
 int  ggml_cuda_ple_conv_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);

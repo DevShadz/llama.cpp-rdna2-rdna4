@@ -6465,6 +6465,9 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     if (const int n_gdn_store = ggml_cuda_gdn_store_try_fuse(*cuda_ctx, cgraph, i)) {
         return n_gdn_store;
     }
+    if (const int n_ple_gate_norm = ggml_cuda_ple_gate_norm_try_fuse(*cuda_ctx, cgraph, i)) {
+        return n_ple_gate_norm;
+    }
     if (const int n_ple_conv = ggml_cuda_ple_conv_try_fuse(*cuda_ctx, cgraph, i)) {
         return n_ple_conv;
     }
