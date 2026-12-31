@@ -670,6 +670,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         const ggml_tensor * tensor_axis_0;
 
         uint32_t il;
+        size_t   seq_idx;  // un-modulo'd deterministic layer index for cross-layer error-diffused rounding
         size_t   rotation; // when assigning tensor slices, rotate how the rounding is done for more even allocation
     };
 
@@ -704,6 +705,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
 
         uint32_t il;
         std::string prefix;
+        size_t seq_idx = 0;
         size_t rotation;
         if (tensor_name.substr(0, 4) == "blk.") {
             const size_t length_prefix = tensor_name.find('.', 4);
@@ -713,20 +715,23 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             const bool is_attn = tensor_name.compare(prefix.size(), 5, "attn_") == 0;
             if (is_attn && ud->model->arch == LLM_ARCH_GEMMA4_ASSISTANT) {
                 // the assistant reads the KV of the last target layer with own KV and the same SWA type, see get_il_eff_kv
-                rotation = 0;
+                seq_idx = 0;
             } else {
                 // attention heads must be on the same device as the KV of the source layer
-                rotation = (is_attn ? get_il_eff_kv(hparams.kv_source(il)) : get_il_eff(il)) % ud->n_devices;
+                seq_idx = is_attn ? get_il_eff_kv(hparams.kv_source(il)) : get_il_eff(il);
             }
+            rotation = seq_idx % ud->n_devices;
         } else if (tensor_name.substr(0, 6) == "cache_") {
             const size_t layer_index_start = tensor_name.find("_l", 6);
             GGML_ASSERT(layer_index_start != std::string::npos);
             il = std::stoull(tensor_name.substr(layer_index_start + 2));
             prefix = "blk." + std::to_string(il) + ".";
-            rotation = get_il_eff_kv(il) % ud->n_devices;
+            seq_idx = get_il_eff_kv(il);
+            rotation = seq_idx % ud->n_devices;
         } else {
             il = 0;
-            rotation = hparams.n_layer() % ud->n_devices;
+            seq_idx = hparams.n_layer();
+            rotation = seq_idx % ud->n_devices;
         }
         const ggml_tensor * tensor_axis_0 = suffix.empty() ? tensor : ud->model->get_tensor((prefix + suffix).c_str());
         if (tensor_axis_0 == nullptr) {
@@ -734,13 +739,13 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             tensor_axis_0 = ud->model->get_tensor((prefix + suffix_fallback).c_str());
         }
         GGML_ASSERT(tensor_axis_0 != nullptr);
-        return {axis, tensor_axis_0, il, rotation};
+        return {axis, tensor_axis_0, il, seq_idx, rotation};
     };
 
     auto get_tensor_config = [&]() -> tensor_config {
         if (ud->model->arch == LLM_ARCH_HRM_TEXT || ud->model->arch == LLM_ARCH_METIS16) {
             // aliased cache slots cannot satisfy the meta-split invariants, so replicate all tensors
-            return {GGML_BACKEND_SPLIT_AXIS_MIRRORED, tensor, 0, 0};
+            return {GGML_BACKEND_SPLIT_AXIS_MIRRORED, tensor, 0, 0, 0};
         }
         if (nc_recr) {
             // the axis-0 source is attn_output (NemoChonk has no ssm_out)
@@ -1392,12 +1397,45 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         const std::vector<int64_t> granularity = get_split_granularity(blck_size, tc.il, segments);
         // boundaries are placed in units of `unit` elements (1 = elements; a NemoChonk recurrent tensor uses one head)
         const std::vector<int64_t> unit = nc_recr ? nc_head_width(segments) : std::vector<int64_t>(segments.size(), 1);
+        static const bool tp_bresenham = [] {
+            const char * e = getenv("LLAMA_TP_BRESENHAM");
+            return e == nullptr || atoi(e) != 0;
+        }();
+        // Cross-layer Bresenham rounding for asymmetric 2-GPU FFN/MoE splits:
+        // when n_blocks = ne_s / g_s is small (e.g. Qwen4-35B-A3B n_ff_exp=512, g_s=256 -> 2 blocks),
+        // floor-rounding with alternating rotation pins dev0 at 75% for every -ts in (50/50, 100/0).
+        // Error diffusion across layers matches the requested -ts ratio exactly while keeping
+        // gate/up/down and biases in lockstep (they share tc.seq_idx, ne_s, g_s).
+        const bool is_ffn_bresenham = tp_bresenham && ud->n_devices == 2 && segments.size() == 1 &&
+            tensor_split != nullptr && tensor_split[0] > 0.0f && tensor_split[1] > 0.0f &&
+            tensor_split[0] != tensor_split[1] &&
+            (std::regex_match(tensor_name, pattern_ffn_up_weight) ||
+             std::regex_match(tensor_name, pattern_ffn_up_bias) ||
+             std::regex_match(tensor_name, pattern_ffn_gate_weight) ||
+             std::regex_match(tensor_name, pattern_ffn_gate_bias) ||
+             std::regex_match(tensor_name, pattern_ffn_down_weight) ||
+             std::regex_match(tensor_name, pattern_ffn_up_shexp_weight) ||
+             std::regex_match(tensor_name, pattern_ffn_gate_shexp_weight) ||
+             std::regex_match(tensor_name, pattern_ffn_down_shexp_weight));
         for (size_t is = 0; is < segments.size(); is++) {
             const int64_t  u    = unit[is];
             GGML_ASSERT(segments[is].first % u == 0 && granularity[is] % u == 0);
             const int64_t  ne_s = segments[is].first / u;
             const uint32_t nr_s = segments[is].second;
             const int64_t  g_s  = granularity[is] / u;
+            if (is_ffn_bresenham && g_s > 0 && ne_s % g_s == 0) {
+                const int64_t n_blocks = ne_s / g_s;
+                const double  frac0    = (double) tensor_split[0] / ((double) tensor_split[0] + (double) tensor_split[1]);
+                const double  target   = (double) n_blocks * frac0;
+                int64_t b0 = (int64_t) std::floor((double) (tc.seq_idx + 1) * target + 1e-9)
+                           - (int64_t) std::floor((double)  tc.seq_idx      * target + 1e-9);
+                b0 = std::max<int64_t>(0, std::min<int64_t>(n_blocks, b0));
+                const int64_t b1 = n_blocks - b0;
+                split_state.ne[is*2 + 0] = b0 * g_s * u;
+                split_state.ne[is*2 + 1] = b1 * g_s * u;
+                split_state.nr[is] = nr_s;
+                continue;
+            }
             int64_t low = 0;
             size_t j = 0;
             for (; j < ud->n_devices - 1; j++) {
