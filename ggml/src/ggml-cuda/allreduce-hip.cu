@@ -195,7 +195,8 @@ static __global__ void ggml_cuda_ar_kernel(
         T_wire       *              wire_write_base,              // where OUR wire data goes: == host_wire_base, or the peer's VRAM (P2P)
         int          *              arrival_write_base,           // where OUR arrival token goes: == arrival_base, or the peer's VRAM (P2P)
         bool                        p2p,                          // wire read base is this device's fine-grained VRAM, arrival read base its uncached VRAM; both written by the peer
-        bool                        lite) {                       // P2P only: store-count drain + release flag, no system fences
+        bool                        lite,                         // P2P only: store-count drain + release flag, no system fences
+        int                         bcast_src = -1) {             // >=0: 1-way broadcast from rank bcast_src (single active rank)
     // `lite` (radiance's discipline for fine-grained peer VRAM): the peer scratch (wire) is fine-grained and the arrival flag uncached device VRAM, so
     // writes go straight to the fabric and reads are not served from a stale L2.  Waiting for this wave's
     // stores to post (s_wait_storecnt 0) and publishing the flag with a system-scope release store orders the
@@ -257,31 +258,49 @@ static __global__ void ggml_cuda_ar_kernel(
             ggml_cuda_ar_signal_get(my_arrival)          == token;
     }
 
+    const bool is_bcast_sender   = bcast_src >= 0 && bcast_src == rank;
+    const bool is_bcast_receiver = bcast_src >= 0 && bcast_src != rank;
+
     // Phase 1: cast sendbuf (T_dst) -> host_mine (T_wire) and store as vectors.
-    if (!stage_done) {
+    // On a 1-way broadcast receiver, skip writing zeros to host_mine.
+    if (!stage_done && !is_bcast_receiver) {
         for (int i = gtid; i < count_vec; i += gnt) {
             const int off = i * ELEMS_PER_VEC;
             T_wire wire[ELEMS_PER_VEC];
             #pragma unroll
             for (int k = 0; k < ELEMS_PER_VEC; ++k) {
                 wire[k] = ggml_cuda_cast<T_wire>(sendbuf[off + k]);
+                if constexpr (!std::is_same<T_dst, T_wire>::value) {
+                    if (is_bcast_sender) {
+                        // Match 2-way BF16 round-trip rounding on the sender rank without Phase 3 readback.
+                        recvbuf[off + k] = ggml_cuda_cast<T_dst>(wire[k]);
+                    }
+                }
             }
             ggml_cuda_memcpy_1<sizeof(wire)>(&host_mine[off], wire);
         }
         if (bid == 0 && tid < count - tail) {
-            host_mine[tail + tid] = ggml_cuda_cast<T_wire>(sendbuf[tail + tid]);
+            const T_wire w = ggml_cuda_cast<T_wire>(sendbuf[tail + tid]);
+            host_mine[tail + tid] = w;
+            if constexpr (!std::is_same<T_dst, T_wire>::value) {
+                if (is_bcast_sender) {
+                    recvbuf[tail + tid] = ggml_cuda_cast<T_dst>(w);
+                }
+            }
         }
     }
 
     // Commit this block's host writes before signalling.
-    if (p2p_lite) {
+    if (!is_bcast_receiver) {
+        if (p2p_lite) {
 #if defined(RDNA4)
-        asm volatile("s_wait_storecnt 0x0" ::: "memory");
+            asm volatile("s_wait_storecnt 0x0" ::: "memory");
 #else
-        __threadfence_system();
+            __threadfence_system();
 #endif
-    } else {
-        __threadfence_system();
+        } else {
+            __threadfence_system();
+        }
     }
     __syncthreads();
 
@@ -309,7 +328,7 @@ static __global__ void ggml_cuda_ar_kernel(
         if (prof_spin != nullptr && bid == 0) {
             prof_spin[0] = (int64_t) wall_clock64();
         }
-        if (!stage_done) {
+        if (!stage_done && !is_bcast_receiver) {
             if (p2p_lite) {
                 __hip_atomic_store(my_slot, token, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
             } else {
@@ -319,11 +338,13 @@ static __global__ void ggml_cuda_ar_kernel(
         }
 
         // Wait for EVERY peer's token for this call before reading its data.
+        // On a 1-way broadcast, the sender skips spinning and receivers wait only for bcast_src.
         bool timed_out = false;
         uint32_t poll_cnt = 0;
         const uint64_t wait_t0 = wall_clock64();
-        for (int j = 0; j < n_devices; ++j) {
+        for (int j = 0; j < n_devices && !is_bcast_sender; ++j) {
             if (j == rank) continue;
+            if (is_bcast_receiver && j != bcast_src) continue;
             const int * other_slot = arrival_base +
                 ((size_t)(slot * n_devices + j) * GGML_CUDA_AR_KERNEL_BLOCKS + bid) * ARRIVAL_INTS;
             // One conditional branch per poll: exit the poll loop on the
@@ -426,13 +447,40 @@ static __global__ void ggml_cuda_ar_kernel(
     // the driver; the tensor keeps the local shard and the host falls back to a
     // butterfly AllReduce to re-sync the devices.  A soft timeout does NOT
     // reach here: the kernel kept waiting and completed the reduction.
-    if (s_ar_timeout != 0) {
+    if (s_ar_timeout != 0 || is_bcast_sender) {
         return;
     }
 
     // Acquire peer's host_other writes (this block's stripe of them).
     if (!p2p_lite) {
         __threadfence_system();
+    }
+
+    if (is_bcast_receiver) {
+        const T_wire * src_peer =
+            host_wire_base + (size_t)(bcast_src * GGML_CUDA_AR_POOL_SIZE + slot) * BUF_ELEMS;
+        for (int i = gtid; i < count_vec; i += gnt) {
+            const int off = i * ELEMS_PER_VEC;
+            T_wire peer[ELEMS_PER_VEC];
+            if (p2p_lite) {
+                ggml_cuda_memcpy_1<sizeof(peer)>(peer, &src_peer[off]);
+            } else {
+                #pragma unroll
+                for (int k = 0; k < ELEMS_PER_VEC; ++k) {
+                    peer[k] = *(const volatile T_wire *)&src_peer[off + k];
+                }
+            }
+            #pragma unroll
+            for (int k = 0; k < ELEMS_PER_VEC; ++k) {
+                recvbuf[off + k] = ggml_cuda_cast<T_dst>(peer[k]);
+            }
+        }
+        if (bid == 0 && tid < count - tail) {
+            const T_wire w = p2p_lite ? src_peer[tail + tid]
+                                      : *(const volatile T_wire *)&src_peer[tail + tid];
+            recvbuf[tail + tid] = ggml_cuda_cast<T_dst>(w);
+        }
+        return;
     }
 
     // Phase 3: read every peer's T_wire vector, cast both sides through T_wire
@@ -722,6 +770,9 @@ struct ggml_cuda_ar_pipeline {
     // MULTI-CHUNK all-reduce and at no other point -- which is the A/B arm for the policy above.  The two
     // counters are the census and the non-vacuity check: the shape history is a heuristic, so an arm that
     // silently stopped flushing reads the same text as one that never flushed at all.
+    bool     bcast_single = true;
+    int      consec_bcast = 0;
+    uint64_t bcast_calls  = 0;
     bool     win32_flush_enabled = true;
     uint64_t win32_flush_seen    = 0;   // AR calls that reached the queueing site
     uint64_t win32_flush_done    = 0;   // ...of which this many queued every rank
@@ -1323,6 +1374,8 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init_raw(
     p->small_blocks     = (int) std::min<uint64_t>(std::max<uint64_t>(ggml_cuda_ar_env_u64("GGML_CUDA_AR_SMALL_BLOCKS", 4), 1), GGML_CUDA_AR_KERNEL_BLOCKS);
     p->small_bytes      = (size_t) ggml_cuda_ar_env_u64("GGML_CUDA_AR_SMALL_BYTES", 64 * 1024);
     p->p2p_lite         = ggml_cuda_ar_env_u64("GGML_CUDA_AR_P2P_LITE", 1) != 0;
+    p->bcast_single     = ggml_cuda_ar_env_u64("GGML_CUDA_AR_BCAST_SINGLE", 1) != 0;
+    p->consec_bcast     = 0;
     p->large_kernel     = ggml_cuda_ar_env_u64("GGML_CUDA_AR_LARGE_KERNEL", 1) != 0;
     {
         const uint64_t lb_env = ggml_cuda_ar_env_u64("GGML_CUDA_AR_LARGE_BLOCKS", 0);
@@ -1763,6 +1816,10 @@ void ggml_cuda_ar_pipeline_free(ggml_cuda_ar_pipeline * p) {
 #ifdef _WIN32
     // The flush census: one line, and only when the pipeline actually ran a reduction.  A Windows arm that
     // expects the queueing to fire reads its number here; `nullptr` today means two policies read one text.
+    if (p->bcast_calls > 0) {
+        GGML_LOG_INFO("%s: 1-way single-active-rank broadcast served %" PRIu64 " AR call(s)\n",
+                      __func__, p->bcast_calls);
+    }
     if (p->win32_flush_seen > 0) {
         GGML_LOG_INFO("%s: Windows WDDM queueing: policy=%s, %" PRIu64 " flush(es) over %" PRIu64
                       " AR call(s), %d small shape(s) tracked (%" PRIu64 " LRU eviction(s))\n",
@@ -2081,11 +2138,37 @@ bool ggml_cuda_ar_allreduce_raw(
         p->large_arrival.dev != nullptr &&
         (p->copy_bytes / GGML_CUDA_AR_POOL_SIZE) >= 65536;
 
+    // 1-way broadcast fast path for single-active-rank small-tensor ARs (e.g. Bresenham 512/0 MoE layers).
+    // Limit consecutive broadcasts to POOL_SIZE - 1 so the sender cannot lap the receiver's staging slot
+    // before the next 2-way AR barrier re-aligns both ranks.
+    // GGML_CUDA_AR_BCAST_SINGLE=0 restores 2-way reduction for single-active-rank layers.
+    int bcast_src = -1;
+    if (p->bcast_single && !use_copy_engine && !use_large_kernel && !p->fused) {
+        int n_active = 0;
+        int last_active = -1;
+        for (int i = 0; i < n; ++i) {
+            if (compute_flag[i]) {
+                ++n_active;
+                last_active = i;
+            }
+        }
+        if (n_active == 1 && p->consec_bcast < GGML_CUDA_AR_POOL_SIZE - 1) {
+            bcast_src = last_active;
+            ++p->consec_bcast;
+            ++p->bcast_calls;
+        } else {
+            p->consec_bcast = 0;
+        }
+    } else {
+        p->consec_bcast = 0;
+    }
+
     // BF16 inactive-shard zeroing: when use_bf16 is on, the combined kernel
     // (chunked kernel path) and the combined add kernel (copy_engine path)
     // both accumulate into the F32 tensor data directly, so an inactive
-    // shard's accumulator must start at zero.
-    if (use_bf16) {
+    // shard's accumulator must start at zero. On a 1-way broadcast receivers
+    // overwrite recvbuf directly without reading it, so zeroing is skipped.
+    if (use_bf16 && bcast_src < 0) {
         for (int i = 0; i < n; ++i) {
             if (!compute_flag[i]) {
                 ggml_cuda_set_device(p->devices[i]);
@@ -2323,7 +2406,7 @@ bool ggml_cuda_ar_allreduce_raw(
                 // Match RCCL/meta-backend semantics: inactive shards contribute
                 // zeros.  On the BF16 path the F32 tensor data was already
                 // zeroed up-front (above), so per-chunk zeroing isn't needed.
-                if (!compute_flag[i] && !use_bf16) {
+                if (!compute_flag[i] && !use_bf16 && bcast_src < 0) {
                     CUDA_CHECK(hipMemsetAsync(data, 0, chunk_dst_bytes, stream));
                 }
 
@@ -2352,7 +2435,8 @@ bool ggml_cuda_ar_allreduce_raw(
                     reinterpret_cast<T_wire *>(p->p2p ? p->p2p_wire[1 - i] : p->host_wire.dev), \
                     reinterpret_cast<int *>(p->p2p ? p->p2p_arrival[1 - i] : p->arrival.dev), \
                     p->p2p, \
-                    p->p2p_lite)
+                    p->p2p_lite, \
+                    bcast_src)
 
                 if (use_bf16) {
                     GGML_ASSERT(input_type == GGML_TYPE_F32);

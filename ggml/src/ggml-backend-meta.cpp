@@ -4950,27 +4950,35 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
             };
 
             // AllReduce(a) + AllReduce(b) == AllReduce(a + b) for independent partial branches.
-            auto get_i_delayed = [&](const int i) -> int {
+            struct delayed_reduce_info {
+                int  end      = 0;
+                int  b1_end   = 0;
+                int  b2_start = 0;
+                int  b2_end   = 0;
+                bool merged   = false;
+            };
+            auto get_i_delayed = [&](const int i) -> delayed_reduce_info {
                 const int i_delayed = get_i_delayed_branch(i);
                 ggml_tensor * node = cgraph->nodes[i_delayed];
+                const delayed_reduce_info single{i_delayed, i_delayed, 0, 0, false};
 
                 if (ggml_node_get_use_count(cgraph, i_delayed) != 1 || (node->flags & GGML_TENSOR_FLAG_OUTPUT)) {
-                    return i_delayed;
+                    return single;
                 }
 
                 for (int id = i_delayed + 1; id < cgraph->n_nodes; id++) {
                     ggml_tensor * next = cgraph->nodes[id];
                     if (next->view_src == node) {
-                        return i_delayed;
+                        return single;
                     }
                     for (int s = 0; s < GGML_MAX_SRC; s++) {
                         if (next->src[s] == node) {
-                            return i_delayed;
+                            return single;
                         }
                     }
 
                     if (next->op == GGML_OP_ALL_GATHER) {
-                        return i_delayed;
+                        return single;
                     }
                     if (ggml_backend_meta_get_split_state(next, false).axis != GGML_BACKEND_SPLIT_AXIS_PARTIAL) {
                         continue;
@@ -4981,7 +4989,7 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                     ggml_tensor * other = cgraph->nodes[i_other_delayed];
                     if (ggml_node_get_use_count(cgraph, i_other_delayed) != 1 || (other->flags & GGML_TENSOR_FLAG_OUTPUT) ||
                             i_other_delayed + 1 >= cgraph->n_nodes) {
-                        return i_delayed;
+                        return single;
                     }
 
                     ggml_tensor * sum = cgraph->nodes[i_other_delayed + 1];
@@ -4990,20 +4998,26 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                             !((sum->src[0] == node && sum->src[1] == other) ||
                               (sum->src[0] == other && sum->src[1] == node)) ||
                             ggml_backend_meta_get_split_state(sum, false).axis != GGML_BACKEND_SPLIT_AXIS_MIRRORED) {
-                        return i_delayed;
+                        return single;
                     }
 
+                    bool asym = false;
                     for (size_t j = 0; j < n_backends; j++) {
                         auto & bcj = backend_ctx->backend_configs[j];
                         const bool compute       = bcj.nodes[i]->flags       & GGML_TENSOR_FLAG_COMPUTE;
                         const bool compute_other = bcj.nodes[i_other]->flags & GGML_TENSOR_FLAG_COMPUTE;
                         if (compute != compute_other) {
-                            return i_delayed;
+                            asym = true;
+                            break;
                         }
                     }
-                    return i_other_delayed + 1;
+                    if (asym && (sum->view_src != nullptr || !ggml_is_contiguous(node) ||
+                                 !ggml_is_contiguous(other) || !ggml_is_contiguous(sum))) {
+                        return single;
+                    }
+                    return {i_other_delayed + 1, i_delayed, i_other, i_other_delayed, true};
                 }
-                return i_delayed;
+                return single;
             };
 
             int i_start = 0;
@@ -5048,35 +5062,64 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                 // the delayed-reduce search walks forward looking for a better reduce point and must not
                 // step over a gather node
                 const int i_partial = i;
-                const int i_delayed = (is_partial && !next_is_gather) ? get_i_delayed(i) : i;
+                const delayed_reduce_info dr_info = (is_partial && !next_is_gather)
+                    ? get_i_delayed(i)
+                    : delayed_reduce_info{i, i, 0, 0, false};
+                const int i_delayed = dr_info.end;
 
                 // If we can delay the AllReduce we need to consider the interaction with zero-sized tensor slices.
                 // A backend with such a slice would normally have valid data after participating in the AllReduce with a node that has
                 //     its compute flag disabled and thus gets its data zeroed out.
                 // If the AllReduce is delayed then the dependent nodes until that point also need to have their compute flag disabled,
                 //     while unrelated nodes skipped over by get_i_delayed must keep their compute flag intact.
+                auto disable_range = [&](auto & bcj, int start_idx, int end_idx) {
+                    std::set<const ggml_tensor *> disabled;
+                    disabled.insert(bcj.nodes[start_idx]);
+                    for (int ii = start_idx + 1; ii <= end_idx; ii++) {
+                        ggml_tensor * node_ii = bcj.nodes[ii];
+                        if ((node_ii->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+                            disabled.insert(node_ii);
+                            continue;
+                        }
+                        bool depends = node_ii->view_src != nullptr && disabled.count(node_ii->view_src);
+                        for (int s = 0; !depends && s < GGML_MAX_SRC; s++) {
+                            if (node_ii->src[s] != nullptr && disabled.count(node_ii->src[s])) {
+                                depends = true;
+                            }
+                        }
+                        if (depends) {
+                            node_ii->flags &= ~GGML_TENSOR_FLAG_COMPUTE;
+                            disabled.insert(node_ii);
+                        }
+                    }
+                };
                 if (i_delayed > i) {
                     for (size_t j = 0; j < n_backends; j++) {
                         auto & bcj = backend_ctx->backend_configs[j];
-                        if ((bcj.nodes[i]->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
-                            std::set<const ggml_tensor *> disabled;
-                            disabled.insert(bcj.nodes[i]);
-                            for (int ii = i + 1; ii <= i_delayed; ii++) {
-                                ggml_tensor * node_ii = bcj.nodes[ii];
-                                if ((node_ii->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
-                                    disabled.insert(node_ii);
-                                    continue;
-                                }
-                                bool depends = node_ii->view_src != nullptr && disabled.count(node_ii->view_src);
-                                for (int s = 0; !depends && s < GGML_MAX_SRC; s++) {
-                                    if (node_ii->src[s] != nullptr && disabled.count(node_ii->src[s])) {
-                                        depends = true;
-                                    }
-                                }
-                                if (depends) {
-                                    node_ii->flags &= ~GGML_TENSOR_FLAG_COMPUTE;
-                                    disabled.insert(node_ii);
-                                }
+                        if (!dr_info.merged) {
+                            if ((bcj.nodes[i]->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+                                disable_range(bcj, i, i_delayed);
+                            }
+                        } else {
+                            const bool c1 = (bcj.nodes[i]->flags & GGML_TENSOR_FLAG_COMPUTE) != 0;
+                            const bool c2 = (bcj.nodes[dr_info.b2_start]->flags & GGML_TENSOR_FLAG_COMPUTE) != 0;
+                            if (!c1 && !c2) {
+                                disable_range(bcj, i, i_delayed);
+                                bcj.nodes[i_delayed]->flags &= ~GGML_TENSOR_FLAG_COMPUTE;
+                            } else if (c1 && !c2) {
+                                disable_range(bcj, dr_info.b2_start, dr_info.b2_end);
+                                ggml_tensor * sum_node = bcj.nodes[i_delayed];
+                                sum_node->op     = GGML_OP_DUP;
+                                sum_node->src[0] = bcj.nodes[dr_info.b1_end];
+                                sum_node->src[1] = nullptr;
+                                sum_node->flags |= GGML_TENSOR_FLAG_COMPUTE;
+                            } else if (!c1 && c2) {
+                                disable_range(bcj, i, dr_info.b1_end);
+                                ggml_tensor * sum_node = bcj.nodes[i_delayed];
+                                sum_node->op     = GGML_OP_DUP;
+                                sum_node->src[0] = bcj.nodes[dr_info.b2_end];
+                                sum_node->src[1] = nullptr;
+                                sum_node->flags |= GGML_TENSOR_FLAG_COMPUTE;
                             }
                         }
                     }

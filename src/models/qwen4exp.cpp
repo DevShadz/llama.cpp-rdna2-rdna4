@@ -4032,6 +4032,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
     static const int shexp_first_env = [] { const char * e = getenv("LLAMA_SHEXP_FIRST"); return e == nullptr ? -1 : atoi(e); }();
     const bool shexp_first = shexp_first_env >= 0 ? (shexp_first_env != 0) : llm_split_mode_is_tensor_like(model.split_mode());
     ggml_tensor * ffn_shexp = nullptr;
+    bool shexp_gated_early = false;
     if (model.layers[il].ffn_up_shexp != nullptr) {
         ffn_shexp =
             build_ffn(cur,
@@ -4041,6 +4042,17 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
                 NULL,
                 LLM_FFN_SILU, LLM_FFN_PAR, il);
         cb(ffn_shexp, "ffn_shexp", il);
+        if (shexp_first && cur_full == nullptr) {
+            // Apply the mirrored sigmoid gate before the routed MoE so meta-backend delayed-reduce
+            // fuses the split shared-expert partial sum into the existing MoE AllReduce (0 extra ARs).
+            ggml_tensor * shared_gate = build_lora_mm(model.layers[il].ffn_gate_inp_shexp, cur);
+            cb(shared_gate, "shared_expert_gate", il);
+            shared_gate = ggml_sigmoid(ctx0, shared_gate);
+            cb(shared_gate, "shared_expert_gate_sigmoid", il);
+            ffn_shexp = ggml_mul(ctx0, ffn_shexp, shared_gate);
+            cb(ffn_shexp, "ffn_shexp_gated", il);
+            shexp_gated_early = true;
+        }
         if (shexp_first) {
             ggml_build_forward_expand(gf, ffn_shexp);
         }
@@ -4069,22 +4081,24 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
 
     // shared experts, as in the Qwen3Next reference
     if (ffn_shexp != nullptr) {
-        // shared expert has its own sigmoided gate (ffn_gate_inp_shexp, one value per token)
-        ggml_tensor * shared_gate = build_lora_mm(model.layers[il].ffn_gate_inp_shexp, cur);
-        if (cur_full != nullptr) {
-            // A5/Qwen4: the shared-expert gate is an F32 weight; its tiny-M MMB path is admitted on a
-            // token-count floor, so the token-split local slice below the floor would take a different
-            // kernel than the full-token OFF run.  Tell the dispatch the full token count (the shape and
-            // grid still use the local slice) -- same arithmetic as OFF, no gather, no split change.
-            ggml_mul_mat_set_full_tokens(shared_gate, (int32_t) n_tokens);
+        if (!shexp_gated_early) {
+            // shared expert has its own sigmoided gate (ffn_gate_inp_shexp, one value per token)
+            ggml_tensor * shared_gate = build_lora_mm(model.layers[il].ffn_gate_inp_shexp, cur);
+            if (cur_full != nullptr) {
+                // A5/Qwen4: the shared-expert gate is an F32 weight; its tiny-M MMB path is admitted on a
+                // token-count floor, so the token-split local slice below the floor would take a different
+                // kernel than the full-token OFF run.  Tell the dispatch the full token count (the shape and
+                // grid still use the local slice) -- same arithmetic as OFF, no gather, no split change.
+                ggml_mul_mat_set_full_tokens(shared_gate, (int32_t) n_tokens);
+            }
+            cb(shared_gate, "shared_expert_gate", il);
+
+            shared_gate = ggml_sigmoid(ctx0, shared_gate);
+            cb(shared_gate, "shared_expert_gate_sigmoid", il);
+
+            ffn_shexp = ggml_mul(ctx0, ffn_shexp, shared_gate);
+            cb(ffn_shexp, "ffn_shexp_gated", il);
         }
-        cb(shared_gate, "shared_expert_gate", il);
-
-        shared_gate = ggml_sigmoid(ctx0, shared_gate);
-        cb(shared_gate, "shared_expert_gate_sigmoid", il);
-
-        ffn_shexp = ggml_mul(ctx0, ffn_shexp, shared_gate);
-        cb(ffn_shexp, "ffn_shexp_gated", il);
 
         // float experts (the BF16 MTP layer of NVFP4 files) and experts in host memory write F32, also with BF16 activations
         cur = build_add_act(moe_out, ffn_shexp);

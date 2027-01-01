@@ -808,13 +808,24 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         // NemoChonk: the shared expert splits too (+2.4 % decode on 2 x R9700, one more reduce per MoE layer);
         // LLAMA_NC_TP_SHEXP=0 keeps it mirrored
         static const bool nc_tp_shexp = [] { const char * e = getenv("LLAMA_NC_TP_SHEXP"); return e == nullptr || atoi(e) != 0; }();
-        if (is_dsv4 || is_glm5_next || (is_nemochonk && nc_tp_shexp)) {
+        // qwen4exp: split shared expert weights and fuse their partial sum into the existing MoE AllReduce
+        // (0 extra AllReduces). LLAMA_QWEN4_TP_SHEXP: 0=mirrored, 1=independent (granularity 128, default),
+        // 2=lockstep with ffn_down_exps.weight (granularity 256).
+        static const int qwen4_tp_shexp = [] { const char * e = getenv("LLAMA_QWEN4_TP_SHEXP"); return e == nullptr ? 1 : atoi(e); }();
+        const bool is_qwen4exp_shexp = ud->model->arch == LLM_ARCH_QWEN4EXP && qwen4_tp_shexp > 0;
+        if (is_dsv4 || is_glm5_next || (is_nemochonk && nc_tp_shexp) || is_qwen4exp_shexp) {
+            const bool lockstep_exps = is_qwen4exp_shexp && qwen4_tp_shexp >= 2 &&
+                hparams.n_ff_shexp > 0 && hparams.n_ff_shexp == hparams.n_ff_exp(0);
             if (std::regex_match(tensor_name, pattern_ffn_up_shexp_weight) ||
                     std::regex_match(tensor_name, pattern_ffn_gate_shexp_weight)) {
-                return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1, "ffn_down_shexp.weight");
+                return lockstep_exps
+                    ? get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1, "ffn_down_exps.weight", "ffn_down_shexp.weight")
+                    : get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1, "ffn_down_shexp.weight");
             }
             if (std::regex_match(tensor_name, pattern_ffn_down_shexp_weight)) {
-                return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0, "ffn_down_shexp.weight");
+                return lockstep_exps
+                    ? get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0, "ffn_down_exps.weight", "ffn_down_shexp.weight")
+                    : get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0, "ffn_down_shexp.weight");
             }
         }
 
