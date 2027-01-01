@@ -2367,6 +2367,18 @@ void llama_context::sched_reserve() {
     const uint32_t n_outputs_pp = std::min(n_tokens, cparams.n_outputs_max);
     const uint32_t n_outputs_draft = std::min(n_tokens_draft, cparams.n_outputs_max);
 
+    // When split output.weight is active alongside --spec-draft-mtp-vocab, the subset graph only
+    // touches ROCm1 (so ROCm0 gets a zero-sized compute buffer). Pre-reserving with the full head
+    // keeps ROCm0's compute buffer allocated for catch-up ingest (n_outputs != 1) and
+    // set_mtp_draft_full(true) fallbacks, since ggml_gallocr_reserve_n is grow-only.
+    if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && mtp_draft != nullptr &&
+            model.output_first != nullptr && !mtp_draft_full && !model.no_alloc()) {
+        mtp_draft_full = true;
+        (void) graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get(), /*split_only =*/ false, nullptr,
+                packed_kq_mask, /*reserve_injection =*/ dflash_draft);
+        mtp_draft_full = false;
+    }
+
     // reserve pp (prompt processing) graph first so that buffers are only allocated once
     {
         auto * gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get(),
@@ -3667,6 +3679,26 @@ bool llama_context::mtp_dev_greedy_init(bool enable) {
         lane.handle    = handle;
         lane.host_slot = host_slot;
         mtp_greedy_lanes.push_back(lane);
+
+        if (model.output_first != nullptr && model.output_first->buffer != nullptr) {
+            ggml_backend_dev_t dev_first = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(model.output_first->buffer));
+            ggml_backend_t backend_first = (dev_first != nullptr && dev_first != dev) ? backend_from_dev(dev_first) : nullptr;
+            if (backend_first != nullptr) {
+                mtp_greedy_lane lane_first;
+                if (resolve_lane(dev_first, lane_first)) {
+                    void * host_slot_first = nullptr;
+                    void * handle_first = lane_first.alloc_fn(backend_first, &host_slot_first);
+                    if (handle_first != nullptr && host_slot_first != nullptr) {
+                        lane_first.backend   = backend_first;
+                        lane_first.handle    = handle_first;
+                        lane_first.host_slot = host_slot_first;
+                        mtp_greedy_lanes.push_back(lane_first);
+                    } else if (handle_first != nullptr) {
+                        lane_first.free_fn(handle_first);
+                    }
+                }
+            }
+        }
     }
 
     mtp_greedy_dev = dev;
@@ -3708,11 +3740,11 @@ bool llama_context::mtp_dev_greedy_set_mode(bool active) {
 // Under `-sm tensor` the row is split along the vocabulary across the simple devices of the Meta
 // backend: one kernel per slice, launched on the exact stream that produced that slice, with the
 // slice's global column base; mtp_dev_greedy_poll merges the lane results on the host.
-bool llama_context::mtp_dev_greedy_try_launch(ggml_tensor * t_logits, ggml_backend_sched_t sched_x, bool active) {
+bool llama_context::mtp_dev_greedy_try_launch(ggml_tensor * t_logits, ggml_tensor * t_logits_first, ggml_backend_sched_t sched_x, bool active) {
     if (!active || t_logits == nullptr || n_outputs != 1 ||
         t_logits->type != GGML_TYPE_F32 || t_logits->ne[0] <= 0 ||
         t_logits->ne[0] > INT32_MAX - 16384 ||
-        t_logits->view_src != nullptr || !ggml_is_contiguous(t_logits) ||
+        t_logits->data == nullptr || !ggml_is_contiguous(t_logits) ||
         ggml_nrows(t_logits) != 1) {
         return false;
     }
@@ -3730,13 +3762,44 @@ bool llama_context::mtp_dev_greedy_try_launch(ggml_tensor * t_logits, ggml_backe
     }
 
     if (!ggml_backend_dev_is_meta(mtp_greedy_dev)) {
-        // single device (1x / -sm layer): one lane over the whole row on its own stream
-        if (mtp_greedy_lanes.size() != 1) {
+        // single device or -sm layer (with optional split output.weight via t_logits_first)
+        if (mtp_greedy_lanes.empty()) {
             return false;
         }
         mtp_greedy_lane & lane = mtp_greedy_lanes[0];
         if (lane.handle == nullptr || lane.launch_fn == nullptr) {
             return false;
+        }
+        if (t_logits_first != nullptr) {
+            if (mtp_greedy_lanes.size() < 2 ||
+                t_logits_first->type != GGML_TYPE_F32 || t_logits_first->ne[0] <= 0 ||
+                t_logits_first->ne[0] + t_logits->ne[0] > INT32_MAX - 16384 ||
+                t_logits_first->view_src != nullptr || !ggml_is_contiguous(t_logits_first) ||
+                ggml_nrows(t_logits_first) != 1) {
+                return false;
+            }
+            ggml_backend_t backend_first = ggml_backend_sched_get_tensor_backend(sched_x, t_logits_first);
+            mtp_greedy_lane & lane_first = mtp_greedy_lanes[1];
+            if (backend_first == nullptr || lane_first.handle == nullptr || lane_first.launch_fn == nullptr ||
+                ggml_backend_get_device(backend_first) != lane_first.dev) {
+                return false;
+            }
+            const int32_t n0 = (int32_t) t_logits_first->ne[0];
+            const int32_t n1 = (int32_t) t_logits->ne[0];
+            mtp_greedy_seq = next_seq;
+            if (!lane_first.launch_fn(backend_first, lane_first.handle, (const float *) t_logits_first->data, 0, n0, next_seq)) {
+                return false;
+            }
+            lane_first.backend  = backend_first;
+            lane_first.launched = true;
+            if (!lane.launch_fn(backend_res, lane.handle, (const float *) t_logits->data, n0, n1, next_seq)) {
+                lane_first.launched = false;
+                return false;
+            }
+            lane.backend  = backend_res;
+            lane.launched = true;
+            mtp_greedy_launched = true;
+            return true;
         }
         if (!lane.launch_fn(backend_res, lane.handle, (const float *) t_logits->data, 0,
                 (int32_t) t_logits->ne[0], next_seq)) {
@@ -3752,7 +3815,7 @@ bool llama_context::mtp_dev_greedy_try_launch(ggml_tensor * t_logits, ggml_backe
     // `-sm tensor`: the logits row is a single [n_vocab, 1] F32 tensor in a Meta buffer.  Build the
     // lane layout from the same split plan the host readback uses, then launch one kernel per
     // simple-device slice with its global column base.
-    if (t_logits->buffer == nullptr) {
+    if (t_logits->buffer == nullptr || t_logits->view_src != nullptr) {
         return false;
     }
     const size_t nbytes = ggml_nbytes(t_logits);
@@ -5403,7 +5466,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         auto * t_embd_span = cparams.embeddings && ub.span ? res->get_embd_span() : nullptr;
 
         // MTP-CHAIN Ph1: single-pass exact 0-ULP greedy argmax into mapped memory (WDDM-flushed)
-        mtp_dev_greedy_try_launch(t_logits, sched_x, use_mtp_dev_greedy);
+        mtp_dev_greedy_try_launch(t_logits, t_logits_first, sched_x, use_mtp_dev_greedy);
         // P2-1: samplers were skipped for fast greedy but the launch did not run -> raw logits.
         const bool force_raw_logits = mtp_dev_greedy_fallback_arm(t_logits, n_outputs_prev);
 
@@ -5728,7 +5791,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         auto * t_embd_span = cparams.embeddings && ubatch.span ? res->get_embd_span() : nullptr;
 
         // MTP-CHAIN Ph1: single-pass exact 0-ULP greedy argmax into mapped memory (WDDM-flushed)
-        mtp_dev_greedy_try_launch(t_logits, sched.get(), use_mtp_dev_greedy);
+        mtp_dev_greedy_try_launch(t_logits, t_logits_first, sched.get(), use_mtp_dev_greedy);
         // P2-1: samplers were skipped for fast greedy but the launch did not run -> raw logits.
         const bool force_raw_logits = mtp_dev_greedy_fallback_arm(t_logits, n_outputs_prev);
 

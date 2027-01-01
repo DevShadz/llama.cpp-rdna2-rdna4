@@ -4005,7 +4005,11 @@ std::shared_ptr<const llama_mtp_draft_vocab> llama_model::mtp_draft_vocab_get(in
     // token d2t[i] (upstream's load_arch_tensors sets n_vocab_out from the table).  The subset is then a row prefix
     // of THAT head and its scatter ids are the mapped token ids, so the cutoff is against the head's row count.
     const bool    d2t_trimmed = d2t != nullptr && out->ne[1] > 0 && d2t->ne[0] == out->ne[1] && out->ne[1] < n_vocab;
-    const int64_t n_rows      = out->ne[1];
+    const bool    split_out   = !d2t_trimmed && output_first != nullptr && output_first->buffer != nullptr &&
+                                output_first->data != nullptr && output_first->type == out->type &&
+                                output_first->ne[0] == out->ne[0] && output_first->nb[1] == out->nb[1];
+    const int64_t n0          = split_out ? output_first->ne[1] : 0;
+    const int64_t n_rows      = n0 + out->ne[1];
     if (n_keep >= n_rows) {
         return nullptr;
     }
@@ -4113,8 +4117,42 @@ std::shared_ptr<const llama_mtp_draft_vocab> llama_model::mtp_draft_vocab_get(in
             while (k + 1 < ids.size() && rows[k + 1] == rows[k] + 1) {
                 k++;
             }
-            ggml_backend_tensor_get(out, host.data() + j * row_bytes, (size_t) rows[j] * row_bytes, (k - j + 1) * row_bytes);
+            const int64_t r0 = rows[j];
+            const int64_t r1 = rows[k] + 1;
+            if (split_out && r0 < n0) {
+                const int64_t mid = std::min(r1, n0);
+                ggml_backend_tensor_get(output_first, host.data() + j * row_bytes, (size_t) r0 * row_bytes, (size_t) (mid - r0) * row_bytes);
+                if (mid < r1) {
+                    ggml_backend_tensor_get(out, host.data() + (j + (size_t) (mid - r0)) * row_bytes, 0, (size_t) (r1 - mid) * row_bytes);
+                }
+            } else {
+                ggml_backend_tensor_get(out, host.data() + j * row_bytes, (size_t) (r0 - n0) * row_bytes, (size_t) (r1 - r0) * row_bytes);
+            }
             j = k + 1;
+        }
+    } else if (split_out) {
+        std::vector<const ggml_tensor *> t0, t1;
+        std::vector<size_t> off0, sz0, doff0, off1, sz1, doff1;
+        t0.reserve(rows.size()); off0.reserve(rows.size()); sz0.reserve(rows.size()); doff0.reserve(rows.size());
+        t1.reserve(rows.size()); off1.reserve(rows.size()); sz1.reserve(rows.size()); doff1.reserve(rows.size());
+        for (size_t j = 0; j < rows.size(); ++j) {
+            if (rows[j] < n0) {
+                t0.push_back(output_first);
+                off0.push_back((size_t) rows[j] * row_bytes);
+                sz0.push_back(row_bytes);
+                doff0.push_back(j * row_bytes);
+            } else {
+                t1.push_back(out);
+                off1.push_back((size_t) (rows[j] - n0) * row_bytes);
+                sz1.push_back(row_bytes);
+                doff1.push_back(j * row_bytes);
+            }
+        }
+        if (!t0.empty()) {
+            ggml_backend_tensor_get_n(t0.data(), host.data(), off0.data(), sz0.data(), doff0.data(), t0.size());
+        }
+        if (!t1.empty()) {
+            ggml_backend_tensor_get_n(t1.data(), host.data(), off1.data(), sz1.data(), doff1.data(), t1.size());
         }
     } else {
         const size_t n_sel_size = rows.size();
@@ -4198,7 +4236,9 @@ int32_t llama_model::mtp_draft_vocab_auto_resolve(int32_t n_devices, bool shared
         return fail("the vocabulary is empty");
     }
     const bool d2t_trimmed = d2t != nullptr && out->ne[1] > 0 && d2t->ne[0] == out->ne[1] && out->ne[1] < n_vocab;
-    const int64_t n_rows = out->ne[1];
+    const int64_t n_rows = (!d2t_trimmed && output_first != nullptr)
+        ? (output_first->ne[1] + out->ne[1])
+        : out->ne[1];
     if (n_rows <= 1) {
         return fail("the LM head has too few rows");
     }

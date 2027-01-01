@@ -1949,7 +1949,9 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
         // context hook builds the subset from that same head, so src identifies both shapes.
         GGML_ASSERT(mtp_draft->n_keep == cparams.mtp_draft_vocab);
         const int64_t n_sel = mtp_draft->head->ne[1];
-        const int64_t n_row = head_w->ne[1];
+        const int64_t n_row = (head_w == model.output && model.output_first != nullptr)
+            ? (model.output_first->ne[1] + head_w->ne[1])
+            : head_w->ne[1];
         ggml_tensor * sub = build_lora_mm(mtp_draft->head, cur);
         cur = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 1, n_row), -INFINITY);
         cur = ggml_set_rows(ctx0, cur, ggml_reshape_2d(ctx0, sub, 1, n_sel), mtp_draft->ids);

@@ -157,7 +157,7 @@ struct llama_context {
     bool mtp_dev_greedy_set_mode(bool active);
     bool mtp_dev_greedy_poll(int32_t * out_id, float * out_p_top1);
     bool mtp_dev_greedy_fallback_topk(int32_t row, int32_t k, llama_token * out_id, float * out_p_top1);
-    bool mtp_dev_greedy_try_launch(ggml_tensor * t_logits, ggml_backend_sched_t sched_x, bool active);
+    bool mtp_dev_greedy_try_launch(ggml_tensor * t_logits, ggml_tensor * t_logits_first, ggml_backend_sched_t sched_x, bool active);
     bool mtp_dev_greedy_fallback_arm(ggml_tensor * t_logits, int64_t n_outputs_prev);
 
     // state rows read from the h_nextn device buffer of ctx_src, see llama_set_ctx_state_src()
