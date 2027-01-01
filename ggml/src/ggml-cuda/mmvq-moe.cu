@@ -1480,19 +1480,19 @@ static __global__ void mul_mat_vec_q_moe_glu_lds_lane(
 
         ggml_cuda_moe_lane_y yl;
         ggml_cuda_moe_lane_load_y<WType>(yl, y, lane);
-        const bool up_soa_live   = SOA && (WType == GGML_TYPE_IQ4_XS) && !shared_expert && (cold_base == nullptr || (uint32_t) raw_id < n_res_cold);
-        const bool gate_soa_live = SOA && (WType == GGML_TYPE_IQ4_XS) && !shared_expert && (cold_gate_base == nullptr || (uint32_t) raw_gate_id < cold_gate_n_res);
         auto load_u = [&](ggml_cuda_moe_lane_w<WType> & dst_w, const char * ptr) __attribute__((always_inline)) {
             if constexpr (SOA && WType == GGML_TYPE_IQ4_XS) {
-                if (up_soa_live) { dst_w.load_soa(ptr, lane); return; }
+                dst_w.load_soa(ptr, lane);
+            } else {
+                dst_w.load(ptr, lane);
             }
-            dst_w.load(ptr, lane);
         };
         auto load_g = [&](ggml_cuda_moe_lane_w<WType> & dst_w, const char * ptr) __attribute__((always_inline)) {
             if constexpr (SOA && WType == GGML_TYPE_IQ4_XS) {
-                if (gate_soa_live) { dst_w.load_soa(ptr, lane); return; }
+                dst_w.load_soa(ptr, lane);
+            } else {
+                dst_w.load(ptr, lane);
             }
-            dst_w.load(ptr, lane);
         };
 
         if constexpr (PINGPONG) {
@@ -2897,7 +2897,8 @@ void mul_mat_vec_q_moe_launch(
                 constexpr int  NW = decltype(nw_c)::value;
                 constexpr bool PP = decltype(pp_c)::value;
                 if constexpr (type == GGML_TYPE_IQ4_XS) {
-                    if (soa_up && soa_gate) {
+                    if (soa_up && soa_gate && cold_base == nullptr && cold_gate_base == nullptr &&
+                            (fusion.shared_up == nullptr || fusion.shared_q8_0)) {
                         ggml_cuda_kernel_launch(mul_mat_vec_q_moe_glu_lds_lane<type, NW, PP, true>, g_params,
                             vx, vy, ids, fusion_k, (float *) dst, ncols_x, nchannels_y, nrows_x,
                             stride_row_x, stride_channel_x, stride_channel_y, stride_channel_dst, (uint32_t) nchannels_dst,

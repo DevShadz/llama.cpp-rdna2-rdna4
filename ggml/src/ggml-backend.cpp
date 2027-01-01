@@ -5499,6 +5499,43 @@ static void ggml_backend_sched_pipe_end(ggml_backend_sched_t sched) {
 }
 
 static enum ggml_status ggml_backend_sched_compute_split(ggml_backend_sched_t sched, int split_id, ggml_backend_sched_compute_state & st) {
+    static const bool split_timing = [] {
+        const char * e = GGML_ENV_STR("GGML_SCHED_SPLIT_TIMING");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    static int64_t st_copy_us[64] = {};
+    static int64_t st_comp_us[64] = {};
+    static int     st_nodes[64]   = {};
+    static int     st_in[64]      = {};
+    static int     st_be[64]      = {};
+    static int     st_passes      = 0;
+    static int     st_max_sp      = -1;
+    if (split_timing && split_id == 0 && st_max_sp >= 0) {
+        st_passes++;
+        if (st_passes == 64) {
+            int64_t sum_copy = 0, sum_comp = 0;
+            GGML_LOG_INFO("GGML_SCHED_SPLIT_TIMING (avg of %d passes):\n", st_passes);
+            for (int k = 0; k <= st_max_sp && k < 64; ++k) {
+                const char * bname = (st_be[k] >= 0 && st_be[k] < sched->n_backends)
+                    ? ggml_backend_name(sched->backends[st_be[k]]) : "?";
+                GGML_LOG_INFO("  split %d (%s, n=%d, in=%d): copy=%.3f ms  comp=%.3f ms\n",
+                    k, bname, st_nodes[k], st_in[k],
+                    (st_copy_us[k] / 1000.0) / st_passes,
+                    (st_comp_us[k] / 1000.0) / st_passes);
+                sum_copy += st_copy_us[k];
+                sum_comp += st_comp_us[k];
+                st_copy_us[k] = 0;
+                st_comp_us[k] = 0;
+            }
+            GGML_LOG_INFO("  sum: copy=%.3f ms  comp=%.3f ms  total=%.3f ms\n",
+                (sum_copy / 1000.0) / st_passes,
+                (sum_comp / 1000.0) / st_passes,
+                ((sum_copy + sum_comp) / 1000.0) / st_passes);
+            st_passes = 0;
+        }
+    }
+    const int64_t st_t0 = split_timing ? ggml_time_us() : 0;
+
     struct ggml_backend_sched_split * split = &sched->splits[split_id];
     int split_backend_id = split->backend_id;
     ggml_backend_t split_backend = sched->backends[split_backend_id];
@@ -5578,6 +5615,7 @@ static enum ggml_status ggml_backend_sched_compute_split(ggml_backend_sched_t sc
             }
         }
 
+        const int64_t st_t1 = split_timing ? ggml_time_us() : 0;
         // The pipeline's repointed inputs keep the ring address only until this split's compute is enqueued
         // (`sched_pipe_unrepoint` documents why that is enough); `pipe_cur` is the buffer this split consumes.
         if (!sched->callback_eval) {
@@ -5738,6 +5776,19 @@ static enum ggml_status ggml_backend_sched_compute_split(ggml_backend_sched_t sc
         // record the event of this split
         if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
             ggml_backend_event_record(sched->events[split_backend_id][sched->cur_copy], split_backend);
+        }
+
+        if (split_timing && split_id < 64) {
+            ggml_backend_synchronize(split_backend);
+            const int64_t st_t2 = ggml_time_us();
+            st_copy_us[split_id] += (st_t1 - st_t0);
+            st_comp_us[split_id] += (st_t2 - st_t1);
+            st_nodes[split_id]    = split->graph.n_nodes;
+            st_in[split_id]       = split->n_inputs;
+            st_be[split_id]       = split_backend_id;
+            if (split_id > st_max_sp) {
+                st_max_sp = split_id;
+            }
         }
 
         st.prev_backend_id = split_backend_id;

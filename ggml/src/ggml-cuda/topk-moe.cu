@@ -76,11 +76,11 @@ __global__ void topk_moe_router_rpb_cuda(const float *         logits,
         v = warp_reduce_sum<TOPK_MOE_ROWS_PER_BLOCK>(v);
         if (threadIdx.x == 0) {
             ((float *) logits)[row0 + threadIdx.y] = v;
-            __threadfence();
         }
     }
     __syncthreads();
     if (tid == 0) {
+        __threadfence();
         s_last = atomicAdd(r_cnt, 1) == (int) gridDim.x - 1;
     }
     __syncthreads();
