@@ -2495,7 +2495,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                     size_t free0 = 0, total0 = 0, free1 = 0, total1 = 0;
                     ggml_backend_dev_memory(pimpl->dev_layer[0].dev, &free0, &total0);
                     ggml_backend_dev_memory(pimpl->dev_output.dev, &free1, &total1);
-                    pct = total0 > total1 ? 66 : (total0 < total1 ? 34 : 50);
+                    // Concurrent zero-input output halves balance by measured decode throughput (~54/46),
+                    // rather than raw VRAM capacity (~66/34).
+                    pct = total0 > total1 ? 54 : (total0 < total1 ? 46 : 50);
                 }
                 const int64_t n_vocab_out = w_out->tensor->ne[1];
                 int64_t n0 = ((n_vocab_out * pct / 100) + 128) & ~255LL;

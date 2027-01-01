@@ -5527,12 +5527,29 @@ static enum ggml_status ggml_backend_sched_compute_split(ggml_backend_sched_t sc
         }
 
         // ensure the previous split's async work has completed before we start
-        // this split, the allocator may have reused buffer regions across splits
+        // this split, the allocator may have reused buffer regions across splits.
+        // Skip the host wait when consecutive zero-input splits run on distinct
+        // discrete GPUs with disjoint buffer types so independent tail work
+        // (e.g. split output.weight halves) executes concurrently.
+        // GGML_SCHED_CONCURRENT_GPU_ZERO_IN=0 restores the legacy wait.
+        static const bool concurrent_gpu_zero_in = [] {
+            const char * e = GGML_ENV_STR("GGML_SCHED_CONCURRENT_GPU_ZERO_IN");
+            return e == nullptr || atoi(e) != 0;
+        }();
         if (split->n_inputs == 0 && st.prev_backend_id >= 0 && st.prev_backend_id != split_backend_id) {
-            if (sched->events[st.prev_backend_id][sched->cur_copy] != NULL) {
-                ggml_backend_event_synchronize(sched->events[st.prev_backend_id][sched->cur_copy]);
-            } else {
-                ggml_backend_synchronize(sched->backends[st.prev_backend_id]);
+            ggml_backend_t prev_backend = sched->backends[st.prev_backend_id];
+            const bool can_overlap_gpu = concurrent_gpu_zero_in &&
+                sched->bufts[st.prev_backend_id] != sched->bufts[split_backend_id] &&
+                !ggml_backend_is_meta(prev_backend) &&
+                !ggml_backend_is_meta(split_backend) &&
+                ggml_backend_dev_type(ggml_backend_get_device(prev_backend)) == GGML_BACKEND_DEVICE_TYPE_GPU &&
+                ggml_backend_dev_type(ggml_backend_get_device(split_backend)) == GGML_BACKEND_DEVICE_TYPE_GPU;
+            if (!can_overlap_gpu) {
+                if (sched->events[st.prev_backend_id][sched->cur_copy] != NULL) {
+                    ggml_backend_event_synchronize(sched->events[st.prev_backend_id][sched->cur_copy]);
+                } else {
+                    ggml_backend_synchronize(prev_backend);
+                }
             }
         }
 
