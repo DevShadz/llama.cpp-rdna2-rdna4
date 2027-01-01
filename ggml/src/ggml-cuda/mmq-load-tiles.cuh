@@ -4,6 +4,7 @@
 #include "common-reduce.cuh"
 
 #include "mmq-config.cuh"
+#include "preshuffle.cuh"
 #include "quantize-unpack.cuh"
 
 // Fused gate/up/GLU: the weight tile alternates chunks of this many up and gate rows, so rows r and r + 8 of an MMA tile (same thread) pair up.
@@ -1443,6 +1444,74 @@ template <ggml_type type, int J, bool fallback, bool has_fusion> static __device
 
         constexpr bool staggered = ggml_cuda_mmq_get_sram_staggered(type, J, fallback, GGML_PREC_Q8);
         x_df[i*sram_stride + threadIdx.x % 8 + (staggered ? (i/8)%4 : 0)] = d * (ls - 32);
+    }
+}
+
+template <ggml_type type, int J, bool fallback, bool has_fusion> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_iq4_xs_soa(
+        const char * __restrict__ x, const char * __restrict__ x_gate, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
+    constexpr int warp_size   = ggml_cuda_get_physical_warp_size();
+    constexpr int nwarps      = ggml_cuda_mmq_get_nthreads(type, J, fallback, GGML_PREC_Q8) / warp_size;
+    constexpr int I           = ggml_cuda_mmq_get_I(type, J, fallback, GGML_PREC_Q8);
+
+    constexpr int sram_stride = ggml_cuda_mmq_get_sram_stride(type, J, fallback, GGML_PREC_Q8);
+    int   * x_qs = (int   *)  x_tile;
+    float * x_df = (float *) (x_qs + MMQ_TILE_NE_K*2);
+
+    constexpr int threads_per_row = MMQ_ITER_K / (4 * QR4_XS);
+    constexpr int nrows = warp_size / threads_per_row;
+    const int kqsx = threadIdx.x % threads_per_row;
+    const int ib_q = kqsx >> 2;
+    const int q4_i = kqsx & 3;
+
+#pragma unroll
+    for (int i0 = 0; i0 < I; i0 += nrows*nwarps) {
+        int i = i0 + (nrows == 1 ? threadIdx.y : threadIdx.y*nrows + threadIdx.x/threads_per_row);
+
+        if (fallback) {
+            i = min(i, i_max);
+        }
+
+        const char * x_src = x;
+        int kbx = kbx0 + i*stride;
+        if constexpr (has_fusion) {
+            constexpr int R = GGML_CUDA_MMQ_FUSION_ROWS;
+            x_src = (i / R) % 2 == 0 ? x : x_gate;
+            kbx   = kbx0 + ((i / (2*R))*R + i % R)*stride;
+        }
+        const char * strip = ggml_cuda_iq4_xs_soa_strip(x_src, kbx);
+        const int aux_q4 = ggml_cuda_iq4_xs_soa_q4(strip, kbx & 7, ib_q, q4_i);
+        const int2 v = get_int_from_table_16(aux_q4, kvalues_iq4nl);
+        const int k0 = 8 * (kqsx / 4) + kqsx % 4;
+
+        x_qs[i*sram_stride + k0 + 0] = v.x;
+        x_qs[i*sram_stride + k0 + 4] = v.y;
+    }
+
+    constexpr int rows_per_warp = warp_size / 8;
+#pragma unroll
+    for (int i0 = 0; i0 < I; i0 += nwarps * rows_per_warp) {
+        int i = i0 + threadIdx.y * rows_per_warp + threadIdx.x / (MMQ_TILE_NE_K/4);
+
+        if (fallback) {
+            i = min(i, i_max);
+        }
+
+        const char * x_src = x;
+        int kbx = kbx0 + i*stride;
+        if constexpr (has_fusion) {
+            constexpr int R = GGML_CUDA_MMQ_FUSION_ROWS;
+            x_src = (i / R) % 2 == 0 ? x : x_gate;
+            kbx   = kbx0 + ((i / (2*R))*R + i % R)*stride;
+        }
+        const char * strip = ggml_cuda_iq4_xs_soa_strip(x_src, kbx);
+        const uint2 hd = ggml_cuda_iq4_xs_soa_head(strip, kbx & 7);
+        const float d = __half2float(__low2half(__builtin_bit_cast(half2, hd.x)));
+        const int ib = threadIdx.x % 8;
+        const uint32_t scales_h = hd.x >> 16;
+        const int ls = (int) (((hd.y >> (4 * ib)) & 0x0Fu) | (((scales_h >> (2 * ib)) & 0x03u) << 4));
+
+        constexpr bool staggered = ggml_cuda_mmq_get_sram_staggered(type, J, fallback, GGML_PREC_Q8);
+        x_df[i*sram_stride + ib + (staggered ? (i/8)%4 : 0)] = d * (ls - 32);
     }
 }
 

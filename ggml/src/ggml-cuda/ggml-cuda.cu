@@ -65,6 +65,7 @@
 #include "ggml-cuda/mm.cuh"
 #include "ggml-cuda/mmvf.cuh"
 #include "ggml-cuda/mmvq.cuh"
+#include "ggml-cuda/preshuffle.cuh"
 #include "ggml-cuda/ggml-cuda-gdn-arms.cuh"   // the GDN family's SSM fusion arms (patch-restructure T4: H-1)
 #include "ggml-cuda/tq.cuh"
 #include "ggml-cuda/mmvq-wmma.cuh"
@@ -2534,6 +2535,7 @@ static void ggml_backend_cuda_buffer_free_buffer(ggml_backend_buffer_t buffer) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
     ggml_cuda_async_input_drain(ctx->device, /*host_sync =*/ true);   // a queued upload into this buffer must not run after it is freed
     ggml_cuda_mmb_fp8_invalidate_buffer(buffer, ctx->device, ctx->dev_ptr, buffer->size);
+    ggml_cuda_preshuffle_invalidate_buffer(ctx->device, ctx->dev_ptr, buffer->size);
     delete ctx;
 }
 
@@ -3341,6 +3343,10 @@ static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
             CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset + done, pin, n, cudaMemcpyHostToDevice, cudaStreamPerThread));
             CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
         }
+        if (ggml_cuda_preshuffle_eligible(ctx->device, buffer, tensor)) {
+            ggml_cuda_preshuffle_iq4_xs_repack(ctx->device, buffer, tensor, offset, size, cudaStreamPerThread);
+            CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+        }
         return;
     }
 #ifdef GGML_USE_HIP
@@ -3348,10 +3354,17 @@ static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
             ctx->memcpy_host_to_device_staged(
                 (char *) tensor->data + offset, size,
                 (const char *) data, size, size, 1, cudaStreamPerThread)) {
+        if (ggml_cuda_preshuffle_eligible(ctx->device, buffer, tensor)) {
+            ggml_cuda_preshuffle_iq4_xs_repack(ctx->device, buffer, tensor, offset, size, cudaStreamPerThread);
+            CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+        }
         return;
     }
 #endif // GGML_USE_HIP
     CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cudaStreamPerThread));
+    if (ggml_cuda_preshuffle_eligible(ctx->device, buffer, tensor)) {
+        ggml_cuda_preshuffle_iq4_xs_repack(ctx->device, buffer, tensor, offset, size, cudaStreamPerThread);
+    }
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
 }
 
@@ -3363,6 +3376,10 @@ static void ggml_backend_cuda_buffer_get_tensor(ggml_backend_buffer_t buffer, co
 #if defined(_WIN32) && defined(GGML_USE_HIP)
     ggml_cuda_win32_flush_active_comm(/*sync=*/1);
 #endif
+    if (ggml_cuda_preshuffle_is_iq4_xs_soa(ctx->device, tensor->data) &&
+            ggml_cuda_preshuffle_iq4_xs_get_unshuffled(ctx->device, tensor, data, offset, size, cudaStreamPerThread)) {
+        return;
+    }
     // see ggml_cuda_bounce_min (the server's context checkpoint save)
     std::unique_lock<std::mutex> lock;
     char * pin = nullptr;
@@ -3464,6 +3481,10 @@ static void ggml_backend_cuda_buffer_set_tensor_2d(ggml_backend_buffer_t buffer,
         if (one_shot) {
             CUDA_CHECK(cudaFreeHost(pin));   // a cached staging buffer is kept for the next tensor
         }
+        if (ggml_cuda_preshuffle_eligible(ctx->device, buffer, tensor)) {
+            ggml_cuda_preshuffle_iq4_xs_repack_2d(ctx->device, buffer, tensor, offset, size, n_copies, stride_tensor, cudaStreamPerThread);
+            CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+        }
         return;
     }
 #ifdef GGML_USE_HIP
@@ -3471,10 +3492,17 @@ static void ggml_backend_cuda_buffer_set_tensor_2d(ggml_backend_buffer_t buffer,
             ctx->memcpy_host_to_device_staged(
                 (char *) tensor->data + offset, stride_tensor,
                 (const char *) data, stride_data, size, n_copies, cudaStreamPerThread)) {
+        if (ggml_cuda_preshuffle_eligible(ctx->device, buffer, tensor)) {
+            ggml_cuda_preshuffle_iq4_xs_repack_2d(ctx->device, buffer, tensor, offset, size, n_copies, stride_tensor, cudaStreamPerThread);
+            CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+        }
         return;
     }
 #endif // GGML_USE_HIP
     CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cudaStreamPerThread));
+    if (ggml_cuda_preshuffle_eligible(ctx->device, buffer, tensor)) {
+        ggml_cuda_preshuffle_iq4_xs_repack(ctx->device, buffer, tensor, offset, size, cudaStreamPerThread);
+    }
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
 }
 
@@ -3504,6 +3532,16 @@ static void ggml_backend_cuda_buffer_set_tensor_n(ggml_backend_buffer_t buffer, 
 
     if (!ggml_cuda_pinned_memory_disabled() &&
             ggml_cuda_set_tensor_n(ctx->device, tensors, data, offsets, sizes, n_tensors)) {
+        bool any_repack = false;
+        for (size_t i = 0; i < n_tensors; i++) {
+            if (sizes[i] > 0 && ggml_cuda_preshuffle_eligible(ctx->device, buffer, tensors[i])) {
+                ggml_cuda_preshuffle_iq4_xs_repack(ctx->device, buffer, tensors[i], offsets[i], sizes[i], cudaStreamPerThread);
+                any_repack = true;
+            }
+        }
+        if (any_repack) {
+            CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+        }
         return;
     }
 
@@ -3517,6 +3555,9 @@ static void ggml_backend_cuda_buffer_set_tensor_n(ggml_backend_buffer_t buffer, 
             sizes[i],
             cudaMemcpyHostToDevice,
             cudaStreamPerThread));
+        if (ggml_cuda_preshuffle_eligible(ctx->device, buffer, tensors[i])) {
+            ggml_cuda_preshuffle_iq4_xs_repack(ctx->device, buffer, tensors[i], offsets[i], sizes[i], cudaStreamPerThread);
+        }
     }
 
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));

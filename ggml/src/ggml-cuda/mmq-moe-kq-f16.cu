@@ -20,6 +20,7 @@
 // mmq-moe-kq-f16.cuh and DIAGNOSTIC.md section 53.
 
 #include "mmq-moe-kq-f16.cuh"
+#include "preshuffle.cuh"
 
 #include <cstddef>
 #include <cstdlib>
@@ -256,7 +257,7 @@ static __global__ void mkqf_moe_kernel(
         const uint32_t * __restrict__ descriptors, const int max_descriptors, float * __restrict__ dst, const int nrows_x,
         const int stride_row_x, const int64_t stride_channel_x, const int stride_col_dst, const int nkb,
         const _Float16 * __restrict__ yh, const int ydiv, const float * __restrict__ yf32, const int64_t ys11, const int64_t ys12,
-        const int yne11, const moe_cache_l1_src l1) {
+        const int yne11, const moe_cache_l1_src l1, const bool soa = false) {
 #if defined(AMD_WMMA_AVAILABLE) && defined(RDNA4)
     constexpr int I   = NW*NT*16;
     constexpr int J   = 32;
@@ -572,7 +573,8 @@ static __global__ void mkqf_moe_glu_kernel(
         const uint32_t * __restrict__ descriptors, const int max_descriptors, float * __restrict__ dst_glu,
         const int nrows_x, const int stride_row_x, const int64_t stride_channel_x, const int stride_col_dst,
         const int nkb, const _Float16 * __restrict__ yh, const int ydiv,
-        const moe_cache_l1_src l1_gate, const moe_cache_l1_src l1_up) {
+        const moe_cache_l1_src l1_gate, const moe_cache_l1_src l1_up,
+        const bool soa_gate = false, const bool soa_up = false) {
 #if defined(AMD_WMMA_AVAILABLE) && defined(RDNA4)
     constexpr int I   = NW*NT*16;
     constexpr int J   = 32;
@@ -964,6 +966,21 @@ static __device__ __forceinline__ void mkqf_iq256_load_blk(
     }
 }
 
+static __device__ __forceinline__ void mkqf_iq256_load_blk_iq4_xs_soa(
+        const char * __restrict__ xrow, const int kb, const int h, mkqf_iq256_blk<6> & dst) {
+    const char * strip = xrow + (size_t) (kb >> 3) * GGML_CUDA_IQ4_XS_SOA_BYTES;
+    const int    blk   = kb & 7;
+    const char * head  = strip + 1024 + blk * 8;
+    __builtin_memcpy(&dst.d_raw, head, 2);
+    __builtin_memcpy(&dst.w[0], head + 2, 6);
+#pragma unroll
+    for (int ib = 0; ib < 8; ++ib) {
+        const int lane_s = (blk << 2) | (ib >> 1);
+        const int hi     = ib & 1;
+        __builtin_memcpy(&dst.w[2 + 2*ib], strip + hi * 512 + lane_s * 16 + h * 8, 8);
+    }
+}
+
 template <int QT>
 static __device__ __forceinline__ mkqf_h8 mkqf_iq256_dequant_reg(
         const mkqf_iq256_blk<QT> & blk, const float d_f, const int ib, const int k2, const int h,
@@ -1099,7 +1116,7 @@ static __global__ void mkqf_iq256_kernel(
         const uint32_t * __restrict__ descriptors, const int max_descriptors, float * __restrict__ dst, const int nrows_x,
         const int stride_row_x, const int64_t stride_channel_x, const int stride_col_dst, const int nkb,
         const _Float16 * __restrict__ yh, const int ydiv, const float * __restrict__ yf32, const int64_t ys11, const int64_t ys12,
-        const int yne11, const moe_cache_l1_src l1) {
+        const int yne11, const moe_cache_l1_src l1, const bool soa = false) {
 #if defined(AMD_WMMA_AVAILABLE) && defined(RDNA4)
     constexpr int I   = NW*NT*16;
     constexpr int J   = 32;
@@ -1217,7 +1234,16 @@ static __global__ void mkqf_iq256_kernel(
             }
 #pragma unroll
             for (int n = 0; n < NT; ++n) {
-                mkqf_iq256_load_blk<QT>(xrow[n] + int64_t(kb)*BS, h, wn[n]);
+                if constexpr (QT == 6) {
+                    const bool is_l1 = l1.prs != nullptr && l1.prs[zt] >= 0 && l1.prs[zt] < l1.slots;
+                    if (soa && !is_l1) {
+                        mkqf_iq256_load_blk_iq4_xs_soa(xrow[n], kb, h, wn[n]);
+                    } else {
+                        mkqf_iq256_load_blk<QT>(xrow[n] + int64_t(kb)*BS, h, wn[n]);
+                    }
+                } else {
+                    mkqf_iq256_load_blk<QT>(xrow[n] + int64_t(kb)*BS, h, wn[n]);
+                }
             }
         };
 
@@ -1334,7 +1360,8 @@ static __global__ void mkqf_iq256_glu_kernel(
         const uint32_t * __restrict__ descriptors, const int max_descriptors, float * __restrict__ dst_glu,
         const int nrows_x, const int stride_row_x, const int64_t stride_channel_x, const int stride_col_dst,
         const int nkb, const _Float16 * __restrict__ yh, const int ydiv,
-        const moe_cache_l1_src l1_gate, const moe_cache_l1_src l1_up) {
+        const moe_cache_l1_src l1_gate, const moe_cache_l1_src l1_up,
+        const bool soa_gate = false, const bool soa_up = false) {
 #if defined(AMD_WMMA_AVAILABLE) && defined(RDNA4)
     constexpr int I   = NW*NT*16;
     constexpr int J   = 32;
@@ -1444,10 +1471,18 @@ static __global__ void mkqf_iq256_glu_kernel(
                 yv[u][1] = ((const mkqf_v4i *) (yrow[u] + kb*256))[1];
             }
         };
-        auto fetch_w = [&](const char * const xrow[NT], const int kb) __attribute__((always_inline)) {
+        auto fetch_w = [&](const char * const xrow[NT], const int kb, const bool x_soa) __attribute__((always_inline)) {
 #pragma unroll
             for (int n = 0; n < NT; ++n) {
-                mkqf_iq256_load_blk<QT>(xrow[n] + int64_t(kb)*BS, h, wn[n]);
+                if constexpr (QT == 6) {
+                    if (x_soa) {
+                        mkqf_iq256_load_blk_iq4_xs_soa(xrow[n], kb, h, wn[n]);
+                    } else {
+                        mkqf_iq256_load_blk<QT>(xrow[n] + int64_t(kb)*BS, h, wn[n]);
+                    }
+                } else {
+                    mkqf_iq256_load_blk<QT>(xrow[n] + int64_t(kb)*BS, h, wn[n]);
+                }
             }
         };
         auto commit_w = [&]() __attribute__((always_inline)) {
@@ -1497,8 +1532,13 @@ static __global__ void mkqf_iq256_glu_kernel(
             }
         }
 
+        const bool g_is_l1 = l1_gate.prs != nullptr && l1_gate.prs[zt] >= 0 && l1_gate.prs[zt] < l1_gate.slots;
+        const bool u_is_l1 = l1_up.prs   != nullptr && l1_up.prs[zt]   >= 0 && l1_up.prs[zt]   < l1_up.slots;
+        const bool g_soa_use = (QT == 6) && soa_gate && !g_is_l1;
+        const bool u_soa_use = (QT == 6) && soa_up   && !u_is_l1;
+
         fetch_y(0);
-        fetch_w(xrow_g, 0);
+        fetch_w(xrow_g, 0, g_soa_use);
         for (int kb = 0; kb < nkb; ++kb) {
             if (kb > 0) {
                 __syncthreads();
@@ -1518,12 +1558,12 @@ static __global__ void mkqf_iq256_glu_kernel(
             commit_w();
             __syncthreads();
             // Overlap up-weight fetch with gate WMMA, then next (y, gate-weight) fetch with up WMMA
-            fetch_w(xrow_u, kb);
+            fetch_w(xrow_u, kb, u_soa_use);
             wmma_body(acc_g);
             commit_w();
             if (kb + 1 < nkb) {
                 fetch_y(kb + 1);
-                fetch_w(xrow_g, kb + 1);
+                fetch_w(xrow_g, kb + 1, g_soa_use);
             }
             wmma_body(acc_u);
         }
@@ -1575,7 +1615,7 @@ static __global__ void mkqf_iq128_kernel(
         const uint32_t * __restrict__ descriptors, const int max_descriptors, float * __restrict__ dst, const int nrows_x,
         const int stride_row_x, const int64_t stride_channel_x, const int stride_col_dst, const int nkb128,
         const _Float16 * __restrict__ yh, const int ydiv, const float * __restrict__ yf32, const int64_t ys11, const int64_t ys12,
-        const int yne11, const moe_cache_l1_src l1) {
+        const int yne11, const moe_cache_l1_src l1, const bool soa = false) {
 #if defined(AMD_WMMA_AVAILABLE) && defined(RDNA4)
     constexpr int I   = NW*NT*16;
     constexpr int J   = 32;
@@ -1761,7 +1801,8 @@ static __global__ void mkqf_iq128_glu_kernel(
         const uint32_t * __restrict__ descriptors, const int max_descriptors, float * __restrict__ dst_glu,
         const int nrows_x, const int stride_row_x, const int64_t stride_channel_x, const int stride_col_dst,
         const int nkb128, const _Float16 * __restrict__ yh, const int ydiv,
-        const moe_cache_l1_src l1_gate, const moe_cache_l1_src l1_up) {
+        const moe_cache_l1_src l1_gate, const moe_cache_l1_src l1_up,
+        const bool soa_gate = false, const bool soa_up = false) {
 #if defined(AMD_WMMA_AVAILABLE) && defined(RDNA4)
     constexpr int I   = NW*NT*16;
     constexpr int J   = 32;
@@ -1951,7 +1992,8 @@ static __global__ void mkqf_iq256_glu_j64_kernel(
         const uint32_t * __restrict__ descriptors, const int max_descriptors, float * __restrict__ dst_glu,
         const int nrows_x, const int stride_row_x, const int64_t stride_channel_x, const int stride_col_dst,
         const int nkb, const _Float16 * __restrict__ yh, const int ydiv,
-        const moe_cache_l1_src l1_gate, const moe_cache_l1_src l1_up) {
+        const moe_cache_l1_src l1_gate, const moe_cache_l1_src l1_up,
+        const bool soa_gate = false, const bool soa_up = false) {
 #if defined(AMD_WMMA_AVAILABLE) && defined(RDNA4)
     if (int(blockIdx.y) >= max_descriptors || descriptors[blockIdx.y] == UINT32_MAX) {
         return;
@@ -2105,8 +2147,17 @@ static __global__ void mkqf_iq256_glu_j64_kernel(
                 ((mkqf_v4i *) &sh.ytile[32 + m0][k0])[1] = yv[1][1];
             }
         };
+        const bool x_is_l1 = (is_up ? l1_up.prs : l1_gate.prs) != nullptr &&
+                             (is_up ? l1_up.prs[zt] : l1_gate.prs[zt]) >= 0 &&
+                             (is_up ? l1_up.prs[zt] : l1_gate.prs[zt]) < (is_up ? l1_up.slots : l1_gate.slots);
+        const bool x_soa_use = (QT == 6) && !x_is_l1 && (is_up ? soa_up : soa_gate);
         fetch_y(0);
-        mkqf_iq256_load_blk<QT>(xrow, h, wn);
+        if constexpr (QT == 6) {
+            if (x_soa_use) { mkqf_iq256_load_blk_iq4_xs_soa(xrow, 0, h, wn); }
+            else           { mkqf_iq256_load_blk<QT>(xrow, h, wn); }
+        } else {
+            mkqf_iq256_load_blk<QT>(xrow, h, wn);
+        }
         for (int kb = 0; kb < nkb; ++kb) {
             if (kb > 0) {
                 __syncthreads();
@@ -2117,7 +2168,12 @@ static __global__ void mkqf_iq256_glu_j64_kernel(
             __syncthreads();
             fetch_y(kb*256 + 128);
             if (kb + 1 < nkb) {
-                mkqf_iq256_load_blk<QT>(xrow + int64_t(kb + 1)*BS, h, wn);
+                if constexpr (QT == 6) {
+                    if (x_soa_use) { mkqf_iq256_load_blk_iq4_xs_soa(xrow, kb + 1, h, wn); }
+                    else           { mkqf_iq256_load_blk<QT>(xrow + int64_t(kb + 1)*BS, h, wn); }
+                } else {
+                    mkqf_iq256_load_blk<QT>(xrow + int64_t(kb + 1)*BS, h, wn);
+                }
             }
             run_ib_range(0, 4, d_f, 0);
             __syncthreads();
@@ -2192,7 +2248,7 @@ static __global__ void mkqf_iq128_j64_kernel(
         const uint32_t * __restrict__ descriptors, const int max_descriptors, float * __restrict__ dst, const int nrows_x,
         const int stride_row_x, const int64_t stride_channel_x, const int stride_col_dst, const int nkb128,
         const _Float16 * __restrict__ yh, const int ydiv, const float * __restrict__ yf32, const int64_t ys11, const int64_t ys12,
-        const int yne11, const moe_cache_l1_src l1) {
+        const int yne11, const moe_cache_l1_src l1, const bool soa = false) {
 #if defined(AMD_WMMA_AVAILABLE) && defined(RDNA4)
     if (int(blockIdx.y) >= max_descriptors || descriptors[blockIdx.y] == UINT32_MAX) {
         return;
@@ -2443,6 +2499,8 @@ struct mkqf_args {
     int              yne11;              // src1->ne[1]
     moe_cache_l1_src l1;
     moe_cache_l1_src l1_up;
+    bool             x_soa = false;
+    bool             x_up_soa = false;
 };
 
 template <int QT>
@@ -2495,7 +2553,7 @@ static void mkqf_moe_launch_iq256(const mkqf_args & a, const bool use_j64, cudaS
             const dim3 grid((a.nrows_x + N_TILE - 1) / N_TILE, a.descriptor_blocks, 1);
             mkqf_iq256_glu_j64_kernel<QT><<<grid, block, 0, stream>>>(a.x, a.x_up, a.ids_dst, a.expert_bounds,
                 a.descriptors, a.max_descriptors, a.dst, a.nrows_x, a.stride_row_x, a.stride_channel_x, a.stride_col_dst,
-                a.nkb, a.yh, a.ydiv, a.l1, a.l1_up);
+                a.nkb, a.yh, a.ydiv, a.l1, a.l1_up, a.x_soa, a.x_up_soa);
             return;
         }
         constexpr int NT = 1;
@@ -2503,7 +2561,7 @@ static void mkqf_moe_launch_iq256(const mkqf_args & a, const bool use_j64, cudaS
         const dim3 grid((a.nrows_x + I - 1) / I, a.descriptor_blocks, 1);
         mkqf_iq256_glu_kernel<NW, NT, QT><<<grid, block, 0, stream>>>(a.x, a.x_up, a.ids_dst, a.expert_bounds,
             a.descriptors, a.max_descriptors, a.dst, a.nrows_x, a.stride_row_x, a.stride_channel_x, a.stride_col_dst,
-            a.nkb, a.yh, a.ydiv, a.l1, a.l1_up);
+            a.nkb, a.yh, a.ydiv, a.l1, a.l1_up, a.x_soa, a.x_up_soa);
         return;
     }
     constexpr int NT = 2;
@@ -2512,11 +2570,11 @@ static void mkqf_moe_launch_iq256(const mkqf_args & a, const bool use_j64, cudaS
     if (a.yh != nullptr) {
         mkqf_iq256_kernel<NW, NT, QT, 1><<<grid, block, 0, stream>>>(a.x, a.ids_dst, a.expert_bounds, a.descriptors,
             a.max_descriptors, a.dst, a.nrows_x, a.stride_row_x, a.stride_channel_x, a.stride_col_dst, a.nkb,
-            a.yh, a.ydiv, nullptr, 0, 0, 1, a.l1);
+            a.yh, a.ydiv, nullptr, 0, 0, 1, a.l1, a.x_soa);
     } else {
         mkqf_iq256_kernel<NW, NT, QT, 2><<<grid, block, 0, stream>>>(a.x, a.ids_dst, a.expert_bounds, a.descriptors,
             a.max_descriptors, a.dst, a.nrows_x, a.stride_row_x, a.stride_channel_x, a.stride_col_dst, a.nkb,
-            nullptr, a.ydiv, a.yf32, a.ys11, a.ys12, a.yne11, a.l1);
+            nullptr, a.ydiv, a.yf32, a.ys11, a.ys12, a.yne11, a.l1, a.x_soa);
     }
 }
 
@@ -2870,6 +2928,8 @@ struct mkqi_args {
     const float * yd;
     moe_cache_l1_src l1;
     moe_cache_l1_src l1_up;
+    bool             x_soa = false;
+    bool             x_up_soa = false;
 };
 
 // Exact-integer IQ256 (IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS) non-GLU routed-expert INT8-WMMA kernel.
@@ -2889,7 +2949,8 @@ static __global__ void mkqi_iq256_kernel(
         const char * __restrict__ x, const int32_t * __restrict__ ids_dst, const int32_t * __restrict__ expert_bounds,
         const uint32_t * __restrict__ descriptors, const int max_descriptors, float * __restrict__ dst, const int nrows_x,
         const int stride_row_x, const int64_t stride_channel_x, const int stride_col_dst, const int nkb,
-        const int8_t * __restrict__ yq, const float * __restrict__ yd, const int ydiv, const moe_cache_l1_src l1) {
+        const int8_t * __restrict__ yq, const float * __restrict__ yd, const int ydiv, const moe_cache_l1_src l1,
+        const bool soa = false) {
 #if defined(AMD_WMMA_AVAILABLE) && defined(RDNA4)
     constexpr int NW    = 8;
     constexpr int I     = NW*16; // 128 rows/WG
@@ -3022,8 +3083,15 @@ static __global__ void mkqi_iq256_kernel(
             }
         };
 
+        const bool x_is_l1 = l1.prs != nullptr && l1.prs[zt] >= 0 && l1.prs[zt] < l1.slots;
+        const bool x_soa_use = (QT == 6) && soa && !x_is_l1;
         fetch_y(0);
-        mkqf_iq256_load_blk<QT>(xrow, h, wn);
+        if constexpr (QT == 6) {
+            if (x_soa_use) { mkqf_iq256_load_blk_iq4_xs_soa(xrow, 0, h, wn); }
+            else           { mkqf_iq256_load_blk<QT>(xrow, h, wn); }
+        } else {
+            mkqf_iq256_load_blk<QT>(xrow, h, wn);
+        }
 
         for (int kb = 0; kb < nkb; ++kb) {
             if (kb > 0) {
@@ -3035,7 +3103,12 @@ static __global__ void mkqi_iq256_kernel(
 
             if (kb + 1 < nkb) {
                 fetch_y(kb + 1);
-                mkqf_iq256_load_blk<QT>(xrow + int64_t(kb + 1)*BS, h, wn);
+                if constexpr (QT == 6) {
+                    if (x_soa_use) { mkqf_iq256_load_blk_iq4_xs_soa(xrow, kb + 1, h, wn); }
+                    else           { mkqf_iq256_load_blk<QT>(xrow + int64_t(kb + 1)*BS, h, wn); }
+                } else {
+                    mkqf_iq256_load_blk<QT>(xrow + int64_t(kb + 1)*BS, h, wn);
+                }
             }
 
             const float d_f = (float) __builtin_bit_cast(_Float16, wc.d_raw);
@@ -3121,7 +3194,8 @@ static __global__ void mkqi_iq256_glu_kernel(
         const uint32_t * __restrict__ descriptors, const int max_descriptors, float * __restrict__ dst, const int nrows_x,
         const int stride_row_x, const int64_t stride_channel_x, const int stride_col_dst, const int nkb,
         const int8_t * __restrict__ yq, const float * __restrict__ yd, const int ydiv,
-        const moe_cache_l1_src l1_gate, const moe_cache_l1_src l1_up) {
+        const moe_cache_l1_src l1_gate, const moe_cache_l1_src l1_up,
+        const bool soa_gate = false, const bool soa_up = false) {
 #if defined(AMD_WMMA_AVAILABLE) && defined(RDNA4)
     constexpr int NW     = 8;
     constexpr int N_TILE = 64;
@@ -3262,8 +3336,17 @@ static __global__ void mkqi_iq256_glu_kernel(
             }
         };
 
+        const bool x_is_l1 = (is_up ? l1_up.prs : l1_gate.prs) != nullptr &&
+                             (is_up ? l1_up.prs[zt] : l1_gate.prs[zt]) >= 0 &&
+                             (is_up ? l1_up.prs[zt] : l1_gate.prs[zt]) < (is_up ? l1_up.slots : l1_gate.slots);
+        const bool x_soa_use = (QT == 6) && !x_is_l1 && (is_up ? soa_up : soa_gate);
         fetch_y(0);
-        mkqf_iq256_load_blk<QT>(xrow, h, wn);
+        if constexpr (QT == 6) {
+            if (x_soa_use) { mkqf_iq256_load_blk_iq4_xs_soa(xrow, 0, h, wn); }
+            else           { mkqf_iq256_load_blk<QT>(xrow, h, wn); }
+        } else {
+            mkqf_iq256_load_blk<QT>(xrow, h, wn);
+        }
 
         for (int kb = 0; kb < nkb; ++kb) {
             if (kb > 0) {
@@ -3275,7 +3358,12 @@ static __global__ void mkqi_iq256_glu_kernel(
 
             if (kb + 1 < nkb) {
                 fetch_y(kb + 1);
-                mkqf_iq256_load_blk<QT>(xrow + int64_t(kb + 1)*BS, h, wn);
+                if constexpr (QT == 6) {
+                    if (x_soa_use) { mkqf_iq256_load_blk_iq4_xs_soa(xrow, kb + 1, h, wn); }
+                    else           { mkqf_iq256_load_blk<QT>(xrow + int64_t(kb + 1)*BS, h, wn); }
+                } else {
+                    mkqf_iq256_load_blk<QT>(xrow + int64_t(kb + 1)*BS, h, wn);
+                }
             }
 
             const float d_f = (float) __builtin_bit_cast(_Float16, wc.d_raw);
@@ -3375,7 +3463,8 @@ static __global__ void mkqi_iq128_kernel(
         const char * __restrict__ x, const int32_t * __restrict__ ids_dst, const int32_t * __restrict__ expert_bounds,
         const uint32_t * __restrict__ descriptors, const int max_descriptors, float * __restrict__ dst, const int nrows_x,
         const int stride_row_x, const int64_t stride_channel_x, const int stride_col_dst, const int nkb,
-        const int8_t * __restrict__ yq, const float * __restrict__ yd, const int ydiv, const moe_cache_l1_src l1) {
+        const int8_t * __restrict__ yq, const float * __restrict__ yd, const int ydiv, const moe_cache_l1_src l1,
+        const bool soa = false) {
 #if defined(AMD_WMMA_AVAILABLE) && defined(RDNA4)
     constexpr int NW    = 8;
     constexpr int I     = NW*16; // 128 rows/WG
@@ -3553,7 +3642,8 @@ static __global__ void mkqi_iq128_glu_kernel(
         const uint32_t * __restrict__ descriptors, const int max_descriptors, float * __restrict__ dst, const int nrows_x,
         const int stride_row_x, const int64_t stride_channel_x, const int stride_col_dst, const int nkb,
         const int8_t * __restrict__ yq, const float * __restrict__ yd, const int ydiv,
-        const moe_cache_l1_src l1_gate, const moe_cache_l1_src l1_up) {
+        const moe_cache_l1_src l1_gate, const moe_cache_l1_src l1_up,
+        const bool soa_gate = false, const bool soa_up = false) {
 #if defined(AMD_WMMA_AVAILABLE) && defined(RDNA4)
     constexpr int NW     = 8;
     constexpr int N_TILE = 64;
@@ -3753,11 +3843,11 @@ static void mkqi_launch_iq256(const mkqi_args & a, const bool use_j64, cudaStrea
         if (use_j64) {
             mkqi_iq256_glu_kernel<QT, 64><<<grid, block, 0, stream>>>(a.x, a.x_up, a.ids_dst, a.expert_bounds,
                 a.descriptors, a.max_descriptors, a.dst, a.nrows_x, a.stride_row_x, a.stride_channel_x,
-                a.stride_col_dst, a.nkb, a.yq, a.yd, a.ydiv, a.l1, a.l1_up);
+                a.stride_col_dst, a.nkb, a.yq, a.yd, a.ydiv, a.l1, a.l1_up, a.x_soa, a.x_up_soa);
         } else {
             mkqi_iq256_glu_kernel<QT, 32><<<grid, block, 0, stream>>>(a.x, a.x_up, a.ids_dst, a.expert_bounds,
                 a.descriptors, a.max_descriptors, a.dst, a.nrows_x, a.stride_row_x, a.stride_channel_x,
-                a.stride_col_dst, a.nkb, a.yq, a.yd, a.ydiv, a.l1, a.l1_up);
+                a.stride_col_dst, a.nkb, a.yq, a.yd, a.ydiv, a.l1, a.l1_up, a.x_soa, a.x_up_soa);
         }
         return;
     }
@@ -3765,11 +3855,11 @@ static void mkqi_launch_iq256(const mkqi_args & a, const bool use_j64, cudaStrea
     if (use_j64) {
         mkqi_iq256_kernel<QT, 64><<<grid, block, 0, stream>>>(a.x, a.ids_dst, a.expert_bounds, a.descriptors,
             a.max_descriptors, a.dst, a.nrows_x, a.stride_row_x, a.stride_channel_x, a.stride_col_dst,
-            a.nkb, a.yq, a.yd, a.ydiv, a.l1);
+            a.nkb, a.yq, a.yd, a.ydiv, a.l1, a.x_soa);
     } else {
         mkqi_iq256_kernel<QT, 32><<<grid, block, 0, stream>>>(a.x, a.ids_dst, a.expert_bounds, a.descriptors,
             a.max_descriptors, a.dst, a.nrows_x, a.stride_row_x, a.stride_channel_x, a.stride_col_dst,
-            a.nkb, a.yq, a.yd, a.ydiv, a.l1);
+            a.nkb, a.yq, a.yd, a.ydiv, a.l1, a.x_soa);
     }
 }
 
@@ -3901,6 +3991,8 @@ static bool mkqi_mul_mat_id(ggml_backend_cuda_context & ctx, const ggml_tensor *
         a.yd = yd.get();
         a.l1    = mkqf_resolve_prefill_l1(wg, ctx.device, stream);
         a.l1_up = mkqf_resolve_prefill_l1(wu, ctx.device, stream);
+        a.x_soa    = (wg->type == GGML_TYPE_IQ4_XS) && ggml_cuda_preshuffle_is_iq4_xs_soa(ctx.device, wg->data);
+        a.x_up_soa = (wu->type == GGML_TYPE_IQ4_XS) && ggml_cuda_preshuffle_is_iq4_xs_soa(ctx.device, wu->data);
         mkqi_dispatch_launch(wg->type, a, use_j64, stream);
         return true;
     }
@@ -3927,6 +4019,7 @@ static bool mkqi_mul_mat_id(ggml_backend_cuda_context & ctx, const ggml_tensor *
         a.yq = yq.get();
         a.yd = yd.get();
         a.l1 = mkqf_resolve_prefill_l1(w, ctx.device, stream);
+        a.x_soa = (w->type == GGML_TYPE_IQ4_XS) && ggml_cuda_preshuffle_is_iq4_xs_soa(ctx.device, w->data);
         mkqi_dispatch_launch(w->type, a, use_j64, stream);
     }
     return true;
@@ -4148,6 +4241,8 @@ struct mkqk_args {
     const void * ysc;
     moe_cache_l1_src l1;
     moe_cache_l1_src l1_up;
+    bool             x_soa = false;
+    bool             x_up_soa = false;
 };
 
 template <int QT, int J>
@@ -5066,6 +5161,8 @@ static bool mkqf_mul_mat_id(ggml_backend_cuda_context & ctx, const ggml_tensor *
         a.yh = yh.get();
         a.l1    = mkqf_resolve_prefill_l1(wg, ctx.device, stream);
         a.l1_up = mkqf_resolve_prefill_l1(wu, ctx.device, stream);
+        a.x_soa    = (wg->type == GGML_TYPE_IQ4_XS) && ggml_cuda_preshuffle_is_iq4_xs_soa(ctx.device, wg->data);
+        a.x_up_soa = (wu->type == GGML_TYPE_IQ4_XS) && ggml_cuda_preshuffle_is_iq4_xs_soa(ctx.device, wu->data);
         mkqf_dispatch_launch(wg->type, a, use_j64, stream);
         return true;
     }
@@ -5098,6 +5195,7 @@ static bool mkqf_mul_mat_id(ggml_backend_cuda_context & ctx, const ggml_tensor *
             a.yne11 = int(ne11);
         }
         a.l1 = mkqf_resolve_prefill_l1(w, ctx.device, stream);
+        a.x_soa = (w->type == GGML_TYPE_IQ4_XS) && ggml_cuda_preshuffle_is_iq4_xs_soa(ctx.device, w->data);
         mkqf_dispatch_launch(w->type, a, use_j64, stream);
     }
     return true;

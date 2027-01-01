@@ -363,6 +363,8 @@ struct mmq_args {
     moe_cache_l1_src l1_gate = {};
     const ggml_tensor * l1_src0 = nullptr;
     const ggml_tensor * l1_gate_src0 = nullptr;
+    // Bit 0: `x` is IQ4_XS Wave32 SoA-preshuffled; Bit 1: `x_gate` is IQ4_XS Wave32 SoA-preshuffled.
+    uint8_t soa_mask = 0;
 };
 
 static size_t mmq_get_nbytes_shared(const ggml_cuda_mmq_config & config, const int cc) {

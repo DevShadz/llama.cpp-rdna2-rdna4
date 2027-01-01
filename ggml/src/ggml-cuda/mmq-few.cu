@@ -5,6 +5,7 @@
 #include "common-math.cuh"
 #include "common-rdna-host.cuh"
 #include "mmq-few.cuh"
+#include "preshuffle.cuh"
 #include "convert.cuh"
 #include "cp-async.cuh"
 #include "mma.cuh"
@@ -1842,6 +1843,9 @@ static int ggml_cuda_mmq_few_min_ncols(const ggml_type type, const int cc, const
 
 bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, const ggml_tensor * dst, const int cc) {
     if (src0->nb[0] != ggml_type_size(src0->type) || src1->nb[0] != ggml_type_size(src1->type)) {
+        return false;
+    }
+    if (src0->type == GGML_TYPE_IQ4_XS && ggml_cuda_preshuffle_is_iq4_xs_soa(ggml_cuda_get_device(), src0->data)) {
         return false;
     }
     const int64_t   ncols          = ids ? ids->ne[1] : src1->ne[1];

@@ -12,12 +12,286 @@
 #include "mmvq.cuh"
 #include "moe-expert-cache.h"
 #include "moe-cpu-pool.h"
+#include "preshuffle.cuh"
 #include "unary.cuh"
 #include "convert.cuh"
 #include "vecdotq.cuh"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
+#include <mutex>
+#include <utility>
+#include <vector>
+
+// ============================================================================
+// Load-time in-place Wave32-coalesced SoA preshuffling for IQ4_XS MoE tensors
+// ============================================================================
+#if defined(GGML_USE_HIP) || defined(GGML_USE_CUDA)
+__launch_bounds__(32, 1)
+static __global__ void ggml_cuda_iq4_xs_preshuffle_kernel(char * __restrict__ base, const int64_t n_strips) {
+    const int64_t s = (int64_t) blockIdx.x;
+    if (s >= n_strips) {
+        return;
+    }
+    char * strip = base + s * GGML_CUDA_IQ4_XS_SOA_BYTES;
+    const int lane = (int) threadIdx.x;
+    const int blk  = lane >> 2;
+    const int j    = lane & 3;
+    const char * b = strip + blk * 136;
+
+    // AoS block_iq4_xs is 136 B (8 B aligned, not always 16 B aligned): use memcpy for loads.
+    uint4 lo, hi;
+    __builtin_memcpy(&lo, b + 8 + j * 32, 16);
+    __builtin_memcpy(&hi, b + 8 + j * 32 + 16, 16);
+    uint2 hd;
+    if (j == 0) {
+        __builtin_memcpy(&hd, b, 8);
+    }
+    __syncthreads();
+
+    *((uint4 *) (strip + lane * 16))       = lo;
+    *((uint4 *) (strip + 512 + lane * 16)) = hi;
+    if (j == 0) {
+        *((uint2 *) (strip + 1024 + blk * 8)) = hd;
+    }
+}
+
+__launch_bounds__(32, 1)
+static __global__ void ggml_cuda_iq4_xs_unshuffle_copy_kernel(
+        const char * __restrict__ src, char * __restrict__ dst, const int64_t n_strips) {
+    const int64_t s = (int64_t) blockIdx.x;
+    if (s >= n_strips) {
+        return;
+    }
+    const char * s_strip = src + s * GGML_CUDA_IQ4_XS_SOA_BYTES;
+    char *       d_strip = dst + s * GGML_CUDA_IQ4_XS_SOA_BYTES;
+    const int lane = (int) threadIdx.x;
+    const int blk  = lane >> 2;
+    const int j    = lane & 3;
+    char * db = d_strip + blk * 136;
+
+    const uint4 lo = *((const uint4 *) (s_strip + lane * 16));
+    const uint4 hi = *((const uint4 *) (s_strip + 512 + lane * 16));
+    __builtin_memcpy(db + 8 + j * 32,      &lo, 16);
+    __builtin_memcpy(db + 8 + j * 32 + 16, &hi, 16);
+    if (j == 0) {
+        const uint2 hd = *((const uint2 *) (s_strip + 1024 + blk * 8));
+        __builtin_memcpy(db, &hd, 8);
+    }
+}
+
+namespace {
+struct preshuffle_registry {
+    std::mutex mutex;
+    std::vector<std::pair<uintptr_t, uintptr_t>> ranges[GGML_CUDA_MAX_DEVICES];
+    std::atomic<bool> any[GGML_CUDA_MAX_DEVICES] = {};
+};
+static preshuffle_registry g_iq4_xs_soa;
+
+static void preshuffle_register(int device, const void * ptr, size_t nbytes) {
+    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES || ptr == nullptr || nbytes == 0) {
+        return;
+    }
+    const uintptr_t lo = (uintptr_t) ptr;
+    const uintptr_t hi = lo + nbytes;
+    std::lock_guard<std::mutex> lock(g_iq4_xs_soa.mutex);
+    auto & v = g_iq4_xs_soa.ranges[device];
+    for (auto & r : v) {
+        if (r.first == lo) {
+            r.second = hi;
+            g_iq4_xs_soa.any[device].store(true, std::memory_order_release);
+            return;
+        }
+    }
+    v.emplace_back(lo, hi);
+    g_iq4_xs_soa.any[device].store(true, std::memory_order_release);
+}
+
+static void preshuffle_unregister_exact(int device, const void * ptr) {
+    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES || ptr == nullptr) {
+        return;
+    }
+    const uintptr_t lo = (uintptr_t) ptr;
+    std::lock_guard<std::mutex> lock(g_iq4_xs_soa.mutex);
+    auto & v = g_iq4_xs_soa.ranges[device];
+    for (size_t i = 0; i < v.size(); ++i) {
+        if (v[i].first == lo) {
+            v.erase(v.begin() + (ptrdiff_t) i);
+            break;
+        }
+    }
+    g_iq4_xs_soa.any[device].store(!v.empty(), std::memory_order_release);
+}
+
+static bool preshuffle_lookup(int device, const void * ptr, uintptr_t * out_lo = nullptr, uintptr_t * out_hi = nullptr) {
+    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES || ptr == nullptr) {
+        return false;
+    }
+    if (!g_iq4_xs_soa.any[device].load(std::memory_order_acquire)) {
+        return false;
+    }
+    const uintptr_t p = (uintptr_t) ptr;
+    std::lock_guard<std::mutex> lock(g_iq4_xs_soa.mutex);
+    for (const auto & r : g_iq4_xs_soa.ranges[device]) {
+        if (p >= r.first && p < r.second) {
+            if (out_lo) { *out_lo = r.first; }
+            if (out_hi) { *out_hi = r.second; }
+            return true;
+        }
+    }
+    return false;
+}
+} // namespace
+
+int ggml_cuda_weight_preshuffle_mode() {
+    static const int mode = [] {
+        const char * e = getenv("GGML_CUDA_WEIGHT_PRESHUFFLE");
+        return e ? atoi(e) : 1;
+    }();
+    return mode;
+}
+
+bool ggml_cuda_preshuffle_eligible(int device, ggml_backend_buffer_t buffer, const ggml_tensor * tensor) {
+    const int mode = ggml_cuda_weight_preshuffle_mode();
+    if (mode <= 0 || buffer == nullptr || tensor == nullptr || tensor->data == nullptr) {
+        return false;
+    }
+    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
+        return false;
+    }
+    const auto & dev = ggml_cuda_info().devices[device];
+    if (dev.warp_size != 32 || (!GGML_CUDA_CC_IS_RDNA2(dev.cc) && !GGML_CUDA_CC_IS_RDNA4(dev.cc))) {
+        return false;
+    }
+    const auto usage = ggml_backend_buffer_get_usage(buffer);
+    const bool usage_ok = (usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) ||
+                          (mode >= 2 && usage == GGML_BACKEND_BUFFER_USAGE_ANY);
+    if (!usage_ok) {
+        return false;
+    }
+    if (tensor->type != GGML_TYPE_IQ4_XS || tensor->view_src != nullptr || tensor->ne[2] < 2) {
+        return false;
+    }
+    if (tensor->ne[0] <= 0 || (size_t) tensor->ne[0] % GGML_CUDA_IQ4_XS_SOA_ELEMS != 0) {
+        return false;
+    }
+    const size_t row_bytes = (size_t) (tensor->ne[0] / QK_K) * sizeof(block_iq4_xs);
+    if (tensor->nb[0] != sizeof(block_iq4_xs) || tensor->nb[1] != row_bytes) {
+        return false;
+    }
+    if ((size_t) tensor->nb[2] != row_bytes * (size_t) tensor->ne[1]) {
+        return false;
+    }
+    const size_t total = ggml_nbytes(tensor);
+    if (total == 0 || (total % GGML_CUDA_IQ4_XS_SOA_BYTES) != 0 || ((uintptr_t) tensor->data & 15u) != 0) {
+        return false;
+    }
+    return true;
+}
+
+bool ggml_cuda_preshuffle_is_iq4_xs_soa(int device, const void * ptr) {
+    if (ggml_cuda_weight_preshuffle_mode() <= 0) {
+        return false;
+    }
+    return preshuffle_lookup(device, ptr);
+}
+
+void ggml_cuda_preshuffle_iq4_xs_repack(int device, ggml_backend_buffer_t buffer, const ggml_tensor * tensor,
+                                        size_t offset, size_t size, cudaStream_t stream) {
+    if (size == 0 || !ggml_cuda_preshuffle_eligible(device, buffer, tensor)) {
+        return;
+    }
+    if ((offset % GGML_CUDA_IQ4_XS_SOA_BYTES) != 0 || (size % GGML_CUDA_IQ4_XS_SOA_BYTES) != 0) {
+        GGML_LOG_WARN("%s: unaligned IQ4_XS upload off=%zu size=%zu for %s; unregistering SoA\n",
+                      __func__, offset, size, tensor->name);
+        preshuffle_unregister_exact(device, tensor->data);
+        return;
+    }
+    const int64_t n_strips = (int64_t) (size / GGML_CUDA_IQ4_XS_SOA_BYTES);
+    ggml_cuda_set_device(device);
+    ggml_cuda_iq4_xs_preshuffle_kernel<<<(unsigned) n_strips, 32, 0, stream>>>(
+        (char *) tensor->data + offset, n_strips);
+    CUDA_CHECK(cudaGetLastError());
+    preshuffle_register(device, tensor->data, ggml_nbytes(tensor));
+}
+
+void ggml_cuda_preshuffle_iq4_xs_repack_2d(int device, ggml_backend_buffer_t buffer, const ggml_tensor * tensor,
+                                           size_t offset, size_t size, size_t n_copies, size_t stride_tensor,
+                                           cudaStream_t stream) {
+    if (size == 0 || n_copies == 0 || !ggml_cuda_preshuffle_eligible(device, buffer, tensor)) {
+        return;
+    }
+    if (stride_tensor == size) {
+        ggml_cuda_preshuffle_iq4_xs_repack(device, buffer, tensor, offset, size * n_copies, stream);
+        return;
+    }
+    if ((offset % GGML_CUDA_IQ4_XS_SOA_BYTES) != 0 ||
+        (size % GGML_CUDA_IQ4_XS_SOA_BYTES) != 0 ||
+        (stride_tensor % GGML_CUDA_IQ4_XS_SOA_BYTES) != 0) {
+        GGML_LOG_WARN("%s: unaligned IQ4_XS 2D upload off=%zu size=%zu stride=%zu for %s; unregistering SoA\n",
+                      __func__, offset, size, stride_tensor, tensor->name);
+        preshuffle_unregister_exact(device, tensor->data);
+        return;
+    }
+    const int64_t n_strips = (int64_t) (size / GGML_CUDA_IQ4_XS_SOA_BYTES);
+    ggml_cuda_set_device(device);
+    for (size_t e = 0; e < n_copies; ++e) {
+        ggml_cuda_iq4_xs_preshuffle_kernel<<<(unsigned) n_strips, 32, 0, stream>>>(
+            (char *) tensor->data + offset + e * stride_tensor, n_strips);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    preshuffle_register(device, tensor->data, ggml_nbytes(tensor));
+}
+
+bool ggml_cuda_preshuffle_iq4_xs_get_unshuffled(int device, const ggml_tensor * tensor, void * host_dst,
+                                                size_t offset, size_t size, cudaStream_t stream) {
+    if (size == 0 || host_dst == nullptr || tensor == nullptr || tensor->data == nullptr) {
+        return false;
+    }
+    uintptr_t lo = 0, hi = 0;
+    if (!preshuffle_lookup(device, tensor->data, &lo, &hi)) {
+        return false;
+    }
+    const size_t strip_lo = (offset / GGML_CUDA_IQ4_XS_SOA_BYTES) * GGML_CUDA_IQ4_XS_SOA_BYTES;
+    const size_t strip_hi = ((offset + size + GGML_CUDA_IQ4_XS_SOA_BYTES - 1) / GGML_CUDA_IQ4_XS_SOA_BYTES) * GGML_CUDA_IQ4_XS_SOA_BYTES;
+    const size_t span     = strip_hi - strip_lo;
+    const int64_t n_strips = (int64_t) (span / GGML_CUDA_IQ4_XS_SOA_BYTES);
+
+    ggml_cuda_set_device(device);
+    void * tmp = nullptr;
+    CUDA_CHECK(cudaMalloc(&tmp, span));
+    ggml_cuda_iq4_xs_unshuffle_copy_kernel<<<(unsigned) n_strips, 32, 0, stream>>>(
+        (const char *) lo + strip_lo, (char *) tmp, n_strips);
+    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(cudaMemcpyAsync(host_dst, (const char *) tmp + (offset - strip_lo), size, cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    CUDA_CHECK(cudaFree(tmp));
+    return true;
+}
+
+void ggml_cuda_preshuffle_invalidate_buffer(int device, const void * dev_ptr, size_t buf_size) {
+    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES || dev_ptr == nullptr || buf_size == 0) {
+        return;
+    }
+    const uintptr_t lo = (uintptr_t) dev_ptr;
+    const uintptr_t hi = lo + buf_size;
+    std::lock_guard<std::mutex> lock(g_iq4_xs_soa.mutex);
+    auto & v = g_iq4_xs_soa.ranges[device];
+    v.erase(std::remove_if(v.begin(), v.end(), [&](const auto & r) {
+        return r.first < hi && r.second > lo;
+    }), v.end());
+    g_iq4_xs_soa.any[device].store(!v.empty(), std::memory_order_release);
+}
+#else
+int  ggml_cuda_weight_preshuffle_mode() { return 0; }
+bool ggml_cuda_preshuffle_eligible(int, ggml_backend_buffer_t, const ggml_tensor *) { return false; }
+bool ggml_cuda_preshuffle_is_iq4_xs_soa(int, const void *) { return false; }
+void ggml_cuda_preshuffle_iq4_xs_repack(int, ggml_backend_buffer_t, const ggml_tensor *, size_t, size_t, cudaStream_t) {}
+void ggml_cuda_preshuffle_iq4_xs_repack_2d(int, ggml_backend_buffer_t, const ggml_tensor *, size_t, size_t, size_t, size_t, cudaStream_t) {}
+bool ggml_cuda_preshuffle_iq4_xs_get_unshuffled(int, const ggml_tensor *, void *, size_t, size_t, cudaStream_t) { return false; }
+void ggml_cuda_preshuffle_invalidate_buffer(int, const void *, size_t) {}
+#endif
 
 static __device__ __forceinline__ void mul_mat_vec_q_moe_red_dst_step(
         const ggml_cuda_mm_fusion_args_device & fusion,
@@ -111,7 +385,9 @@ static __global__ void mul_mat_vec_q_moe(
         const uint32_t cpu_ids_stride,
         const uint32_t * __restrict__ cpu_fb_flag,
         const bool cpu_fb_up_pool_only = false,
-        const bool cpu_fb_gate_pool_only = false) {
+        const bool cpu_fb_gate_pool_only = false,
+        const bool vx_soa = false,
+        const bool vgate_soa = false) {
     const void    * GGML_CUDA_RESTRICT vx  = vx_ptr;
     const void    * GGML_CUDA_RESTRICT vy  = vy_ptr;
     const int32_t * GGML_CUDA_RESTRICT ids = ids_ptr;
@@ -425,6 +701,22 @@ static __global__ void mul_mat_vec_q_moe(
             goto moe_dot_done;
         }
     }
+    auto dot_x = [&](const int kby, const int kbx_i) __attribute__((always_inline)) -> float {
+        if constexpr (type == GGML_TYPE_IQ4_XS) {
+            if (vx_soa && vx_use == vx_ptr) {
+                return ggml_cuda_vec_dot_iq4_xs_soa_q8_1(vx_use, &y[kby], kbx_i, kqs);
+            }
+        }
+        return vec_dot_q_cuda(vx_use, &y[kby], kbx_i, kqs);
+    };
+    auto dot_g = [&](const int kby, const int kbx_i) __attribute__((always_inline)) -> float {
+        if constexpr (type == GGML_TYPE_IQ4_XS) {
+            if (vgate_soa && vgate_use == fusion.gate) {
+                return ggml_cuda_vec_dot_iq4_xs_soa_q8_1(vgate_use, &y[kby], kbx_i, kqs);
+            }
+        }
+        return vec_dot_q_cuda(vgate_use, &y[kby], kbx_i, kqs);
+    };
     if (rows_abreast && blocks_per_row_x % n_groups == 0) {
         // every row keeps the same K-blocks: one y block serves all rows
         for (int kbx = threadIdx.x / (qi/vdr); kbx < blocks_per_row_x; kbx += n_groups) {
@@ -432,10 +724,10 @@ static __global__ void mul_mat_vec_q_moe(
 #pragma unroll
             for (int i = 0; i < c_rows_per_block; ++i) {
                 if (i < rows_valid) {
-                    tmp[i] += vec_dot_q_cuda(vx_use, &y[kby], kbx_offset + i*stride_row_x_use + kbx, kqs);
+                    tmp[i] += dot_x(kby, kbx_offset + i*stride_row_x_use + kbx);
                     if constexpr (has_fusion) {
                         if (use_gate) {
-                            tmp_gate[i] += vec_dot_q_cuda(vgate_use, &y[kby], kbx_offset_gate + i*gate_row_x_st + kbx, kqs);
+                            tmp_gate[i] += dot_g(kby, kbx_offset_gate + i*gate_row_x_st + kbx);
                         }
                     }
                 }
@@ -456,10 +748,10 @@ static __global__ void mul_mat_vec_q_moe(
                 const int kbx = kb0[i] + k0;
                 if (kbx < blocks_per_row_x) {
                     const int kby = kbx * (qk/QK8_1);
-                    tmp[i] += vec_dot_q_cuda(vx_use, &y[kby], kbx_offset + i*stride_row_x_use + kbx, kqs);
+                    tmp[i] += dot_x(kby, kbx_offset + i*stride_row_x_use + kbx);
                     if constexpr (has_fusion) {
                         if (use_gate) {
-                            tmp_gate[i] += vec_dot_q_cuda(vgate_use, &y[kby], kbx_offset_gate + i*gate_row_x_st + kbx, kqs);
+                            tmp_gate[i] += dot_g(kby, kbx_offset_gate + i*gate_row_x_st + kbx);
                         }
                     }
                 }
@@ -472,10 +764,10 @@ static __global__ void mul_mat_vec_q_moe(
         const int i   = it / blocks_per_row_x;
         const int kbx = it % blocks_per_row_x;
         const int kby = kbx * (qk/QK8_1);
-        tmp[i] += vec_dot_q_cuda(vx_use, &y[kby], kbx_offset + i*stride_row_x_use + kbx, kqs);
+        tmp[i] += dot_x(kby, kbx_offset + i*stride_row_x_use + kbx);
         if constexpr (has_fusion) {
             if (use_gate) {
-                tmp_gate[i] += vec_dot_q_cuda(vgate_use, &y[kby], kbx_offset_gate + i*gate_row_x_st + kbx, kqs);
+                tmp_gate[i] += dot_g(kby, kbx_offset_gate + i*gate_row_x_st + kbx);
             }
         }
     }
@@ -627,7 +919,7 @@ static __global__ void mul_mat_vec_q_moe_down_mwr(
         const void * vx_ptr, const void * vy_ptr, const int32_t * ids_ptr, const ggml_cuda_mm_fusion_args_device fusion,
         const uint32_t ncols_x, const uint3 nchannels_y, const uint32_t nrows_x,
         const uint32_t stride_row_x, const uint32_t stride_channel_x, const uint32_t stride_channel_y,
-        const uint32_t nchannels_dst) {
+        const uint32_t nchannels_dst, const bool vx_soa = false) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     if constexpr (warp_size != 32) {
         GGML_UNUSED_VARS(vx_ptr, vy_ptr, ids_ptr, fusion, ncols_x, nchannels_y, nrows_x,
@@ -718,6 +1010,14 @@ static __global__ void mul_mat_vec_q_moe_down_mwr(
 #else
             constexpr bool rows_abreast = false;
 #endif
+            auto dot_d = [&](const int kby, const int kbx_i) __attribute__((always_inline)) -> float {
+                if constexpr (type == GGML_TYPE_IQ4_XS) {
+                    if (vx_soa) {
+                        return ggml_cuda_vec_dot_iq4_xs_soa_q8_1(vx_ptr, &y[kby], kbx_i, kqs);
+                    }
+                }
+                return vec_dot_q_cuda(vx_ptr, &y[kby], kbx_i, kqs);
+            };
             float tmp[c_rows_per_block] = {0.0f};
             if (rows_abreast && blocks_per_row_x % n_groups == 0) {
                 for (int kbx = threadIdx.x / (qi/vdr); kbx < blocks_per_row_x; kbx += n_groups) {
@@ -725,7 +1025,7 @@ static __global__ void mul_mat_vec_q_moe_down_mwr(
 #pragma unroll
                     for (int i = 0; i < c_rows_per_block; ++i) {
                         if (i < rows_valid) {
-                            tmp[i] += vec_dot_q_cuda(vx_ptr, &y[kby], kbx_offset + i*stride_row_x + kbx, kqs);
+                            tmp[i] += dot_d(kby, kbx_offset + i*stride_row_x + kbx);
                         }
                     }
                 }
@@ -742,7 +1042,7 @@ static __global__ void mul_mat_vec_q_moe_down_mwr(
                         const int kbx = kb0[i] + k0;
                         if (kbx < blocks_per_row_x) {
                             const int kby = kbx * (qk/QK8_1);
-                            tmp[i] += vec_dot_q_cuda(vx_ptr, &y[kby], kbx_offset + i*stride_row_x + kbx, kqs);
+                            tmp[i] += dot_d(kby, kbx_offset + i*stride_row_x + kbx);
                         }
                     }
                 }
@@ -753,7 +1053,7 @@ static __global__ void mul_mat_vec_q_moe_down_mwr(
                     const int i   = it / blocks_per_row_x;
                     const int kbx = it % blocks_per_row_x;
                     const int kby = kbx * (qk/QK8_1);
-                    tmp[i] += vec_dot_q_cuda(vx_ptr, &y[kby], kbx_offset + i*stride_row_x + kbx, kqs);
+                    tmp[i] += dot_d(kby, kbx_offset + i*stride_row_x + kbx);
                 }
             }
 #pragma unroll
@@ -1012,6 +1312,17 @@ struct ggml_cuda_moe_lane_w<GGML_TYPE_IQ4_XS> {
         __builtin_memcpy(head, b, sizeof(head));
         __builtin_memcpy(q, b->qs + 32 * j, sizeof(q));
     }
+    __device__ __forceinline__ void load_soa(const char * row, const int g) {
+        const char * strip = row + (size_t) (g >> 5) * GGML_CUDA_IQ4_XS_SOA_BYTES;
+        const int    l     = g & 31;
+        j = l & 3;
+        const uint4 lo = *((const uint4 *) (strip + l * 16));
+        const uint4 hi = *((const uint4 *) (strip + 512 + l * 16));
+        const uint2 hd = *((const uint2 *) (strip + 1024 + (l >> 2) * 8));
+        q[0][0] = lo.x; q[0][1] = lo.y; q[0][2] = lo.z; q[0][3] = lo.w;
+        q[1][0] = hi.x; q[1][1] = hi.y; q[1][2] = hi.z; q[1][3] = hi.w;
+        head[0] = hd.x; head[1] = hd.y;
+    }
     // four 4-bit indices -> kvalues_iq4nl via three v_perm_b32 instructions (gfx103x & gfx120x)
     static __device__ __forceinline__ int map_lo(const uint32_t q) {
         const uint32_t k  = q & 0x07070707u;
@@ -1045,7 +1356,7 @@ struct ggml_cuda_moe_lane_w<GGML_TYPE_IQ4_XS> {
 
 // 1-token NWARPS-warp x (32/NWARPS)-row (32 rows/block = 1 full Q8_1 group) lane-dot MoE gate+up+GLU -> Q8_1 kernel.
 // Activations are loaded once per warp into registers and reused across all rows.
-template <ggml_type type, int NWARPS = 8, bool PINGPONG = false>
+template <ggml_type type, int NWARPS = 8, bool PINGPONG = false, bool SOA = false>
 __launch_bounds__(NWARPS * 32, 1)
 static __global__ void mul_mat_vec_q_moe_glu_lds_lane(
         const void * vx_ptr, const void * vy_ptr, const int32_t * ids_ptr, const ggml_cuda_mm_fusion_args_device fusion,
@@ -1169,11 +1480,25 @@ static __global__ void mul_mat_vec_q_moe_glu_lds_lane(
 
         ggml_cuda_moe_lane_y yl;
         ggml_cuda_moe_lane_load_y<WType>(yl, y, lane);
+        const bool up_soa_live   = SOA && (WType == GGML_TYPE_IQ4_XS) && !shared_expert && (cold_base == nullptr || (uint32_t) raw_id < n_res_cold);
+        const bool gate_soa_live = SOA && (WType == GGML_TYPE_IQ4_XS) && !shared_expert && (cold_gate_base == nullptr || (uint32_t) raw_gate_id < cold_gate_n_res);
+        auto load_u = [&](ggml_cuda_moe_lane_w<WType> & dst_w, const char * ptr) __attribute__((always_inline)) {
+            if constexpr (SOA && WType == GGML_TYPE_IQ4_XS) {
+                if (up_soa_live) { dst_w.load_soa(ptr, lane); return; }
+            }
+            dst_w.load(ptr, lane);
+        };
+        auto load_g = [&](ggml_cuda_moe_lane_w<WType> & dst_w, const char * ptr) __attribute__((always_inline)) {
+            if constexpr (SOA && WType == GGML_TYPE_IQ4_XS) {
+                if (gate_soa_live) { dst_w.load_soa(ptr, lane); return; }
+            }
+            dst_w.load(ptr, lane);
+        };
 
         if constexpr (PINGPONG) {
             ggml_cuda_moe_lane_w<WType> wu, wg;
             if (row0 < (int) nrows_x) {
-                wu.load(up_base + (size_t) row0 * up_row_bytes, lane);
+                load_u(wu, up_base + (size_t) row0 * up_row_bytes);
             }
 #pragma unroll 1
             for (int r = 0; r < MOE_LANE_GLU_ROWS; ++r) {
@@ -1181,10 +1506,10 @@ static __global__ void mul_mat_vec_q_moe_glu_lds_lane(
                 if (row >= (int) nrows_x) {
                     break;
                 }
-                wg.load(gate_base + (size_t) row * gate_row_bytes, lane);
+                load_g(wg, gate_base + (size_t) row * gate_row_bytes);
                 float result = warp_reduce_sum<warp_size, true>(wu.dot(yl));
                 if (r + 1 < MOE_LANE_GLU_ROWS && row + 1 < (int) nrows_x) {
-                    wu.load(up_base + (size_t) (row + 1) * up_row_bytes, lane);
+                    load_u(wu, up_base + (size_t) (row + 1) * up_row_bytes);
                 }
                 float gate_value = warp_reduce_sum<warp_size, true>(wg.dot(yl));
                 if (lane == 0) {
@@ -1200,8 +1525,8 @@ static __global__ void mul_mat_vec_q_moe_glu_lds_lane(
                 for (int r = 0; r < MOE_LANE_GLU_LOAD; ++r) {
                     const int row = row0 + r0 + r;
                     if (row < (int) nrows_x) {
-                        u[r].load(up_base   + (size_t) row * up_row_bytes, lane);
-                        g[r].load(gate_base + (size_t) row * gate_row_bytes, lane);
+                        load_u(u[r], up_base   + (size_t) row * up_row_bytes);
+                        load_g(g[r], gate_base + (size_t) row * gate_row_bytes);
                     }
                 }
 #pragma unroll
@@ -2184,7 +2509,8 @@ static __global__ void mul_mat_vec_q_moe_glu_lds(
         float * dst_ptr,
         const uint32_t ncols_x, const uint3 nchannels_y, const uint32_t nrows_x,
         const uint32_t stride_row_x, const uint32_t stride_channel_x, const uint32_t stride_channel_y,
-        const uint32_t stride_channel_dst, const uint32_t nchannels_dst) {
+        const uint32_t stride_channel_dst, const uint32_t nchannels_dst,
+        const bool vx_soa = false, const bool vgate_soa = false) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     if constexpr (warp_size != 32) {
         GGML_UNUSED_VARS(vx_ptr, vy_ptr, ids_ptr, fusion, dst_ptr, ncols_x, nchannels_y, nrows_x,
@@ -2265,14 +2591,30 @@ static __global__ void mul_mat_vec_q_moe_glu_lds(
 #else
         constexpr bool rows_abreast = false;
 #endif
+        auto dot_gu_u = [&](const int kby, const int kbx_i) __attribute__((always_inline)) -> float {
+            if constexpr (type == GGML_TYPE_IQ4_XS) {
+                if (vx_soa && !shared_expert) {
+                    return ggml_cuda_vec_dot_iq4_xs_soa_q8_1(vx, &y[kby], kbx_i, kqs);
+                }
+            }
+            return vec_dot_q_cuda(vx, &y[kby], kbx_i, kqs);
+        };
+        auto dot_gu_g = [&](const int kby, const int kbx_i) __attribute__((always_inline)) -> float {
+            if constexpr (type == GGML_TYPE_IQ4_XS) {
+                if (vgate_soa && !shared_expert) {
+                    return ggml_cuda_vec_dot_iq4_xs_soa_q8_1(vgate, &y[kby], kbx_i, kqs);
+                }
+            }
+            return vec_dot_q_cuda(vgate, &y[kby], kbx_i, kqs);
+        };
         if (rows_abreast && blocks_per_row_x % n_groups == 0) {
             for (int kbx = lane / (qi / vdr); kbx < blocks_per_row_x; kbx += n_groups) {
                 const int kby = kbx * (qk / QK8_1);
 #pragma unroll
                 for (int i = 0; i < RPB_W; ++i) {
                     if (i < rows_valid) {
-                        tmp[i]      += vec_dot_q_cuda(vx,    &y[kby], kbx_offset + i * stride_row_x + kbx, kqs);
-                        tmp_gate[i] += vec_dot_q_cuda(vgate, &y[kby], kbx_offset + i * stride_row_x + kbx, kqs);
+                        tmp[i]      += dot_gu_u(kby, kbx_offset + i * stride_row_x + kbx);
+                        tmp_gate[i] += dot_gu_g(kby, kbx_offset + i * stride_row_x + kbx);
                     }
                 }
             }
@@ -2289,8 +2631,8 @@ static __global__ void mul_mat_vec_q_moe_glu_lds(
                     const int kbx = kb0[i] + k0;
                     if (kbx < blocks_per_row_x) {
                         const int kby = kbx * (qk / QK8_1);
-                        tmp[i]      += vec_dot_q_cuda(vx,    &y[kby], kbx_offset + i * stride_row_x + kbx, kqs);
-                        tmp_gate[i] += vec_dot_q_cuda(vgate, &y[kby], kbx_offset + i * stride_row_x + kbx, kqs);
+                        tmp[i]      += dot_gu_u(kby, kbx_offset + i * stride_row_x + kbx);
+                        tmp_gate[i] += dot_gu_g(kby, kbx_offset + i * stride_row_x + kbx);
                     }
                 }
             }
@@ -2301,8 +2643,8 @@ static __global__ void mul_mat_vec_q_moe_glu_lds(
                 const int i   = it / blocks_per_row_x;
                 const int kbx = it % blocks_per_row_x;
                 const int kby = kbx * (qk / QK8_1);
-                tmp[i]      += vec_dot_q_cuda(vx,    &y[kby], kbx_offset + i * stride_row_x + kbx, kqs);
-                tmp_gate[i] += vec_dot_q_cuda(vgate, &y[kby], kbx_offset + i * stride_row_x + kbx, kqs);
+                tmp[i]      += dot_gu_u(kby, kbx_offset + i * stride_row_x + kbx);
+                tmp_gate[i] += dot_gu_g(kby, kbx_offset + i * stride_row_x + kbx);
             }
         }
     }
@@ -2445,6 +2787,8 @@ void mul_mat_vec_q_moe_launch(
     // rpb=2 matches n_groups=4 cleanly (1 dot product per thread group, +4.6% on Qwen4-35B-A3B IQ4_XS).
     // GGML_CUDA_MOE_RPB_SHORT=0 restores the ceil(8 / K-blocks) rule; 2/4/8 force a value.
     const int dev = ggml_cuda_get_device();
+    const bool soa_up   = (type == GGML_TYPE_IQ4_XS) && ggml_cuda_preshuffle_is_iq4_xs_soa(dev, vx);
+    const bool soa_gate = (type == GGML_TYPE_IQ4_XS) && fusion.gate != nullptr && ggml_cuda_preshuffle_is_iq4_xs_soa(dev, fusion.gate);
     const int cc_moe = ggml_cuda_info().devices[dev].cc;
     const int n_groups = warp_size / (ggml_cuda_type_traits<type>::qi / get_vdr_mmvq(type, true));
     if (blocks_per_row_x > 0 && blocks_per_row_x < 8) {
@@ -2552,6 +2896,16 @@ void mul_mat_vec_q_moe_launch(
             const auto launch_glu = [&](auto nw_c, auto pp_c) {
                 constexpr int  NW = decltype(nw_c)::value;
                 constexpr bool PP = decltype(pp_c)::value;
+                if constexpr (type == GGML_TYPE_IQ4_XS) {
+                    if (soa_up && soa_gate) {
+                        ggml_cuda_kernel_launch(mul_mat_vec_q_moe_glu_lds_lane<type, NW, PP, true>, g_params,
+                            vx, vy, ids, fusion_k, (float *) dst, ncols_x, nchannels_y, nrows_x,
+                            stride_row_x, stride_channel_x, stride_channel_y, stride_channel_dst, (uint32_t) nchannels_dst,
+                            cold_base, (uint32_t) n_res_cold, cold_channel_stride, cold_row_stride,
+                            cold_gate_base, (uint32_t) cold_gate_n_res, cold_gate_channel_stride, cold_gate_row_stride);
+                        return;
+                    }
+                }
                 ggml_cuda_kernel_launch(mul_mat_vec_q_moe_glu_lds_lane<type, NW, PP>, g_params,
                     vx, vy, ids, fusion_k, (float *) dst, ncols_x, nchannels_y, nrows_x,
                     stride_row_x, stride_channel_x, stride_channel_y, stride_channel_dst, (uint32_t) nchannels_dst,
@@ -2639,7 +2993,8 @@ void mul_mat_vec_q_moe_launch(
         const ggml_cuda_kernel_launch_params g_params(g_nums, g_dims, 0, stream);
         ggml_cuda_kernel_launch(mul_mat_vec_q_moe_glu_lds<type>, g_params,
             vx, vy, ids, fusion_k, (float *) dst, ncols_x, nchannels_y, nrows_x,
-            stride_row_x, stride_channel_x, stride_channel_y, stride_channel_dst, (uint32_t) nchannels_dst);
+            stride_row_x, stride_channel_x, stride_channel_y, stride_channel_dst, (uint32_t) nchannels_dst,
+            soa_up, soa_gate);
         return;
     }
 
@@ -2667,7 +3022,7 @@ void mul_mat_vec_q_moe_launch(
             constexpr int RPB = decltype(rpb_c)::value;
             ggml_cuda_kernel_launch(mul_mat_vec_q_moe_down_mwr<type, RPB>, m_params,
                 vx, vy, ids, fusion_k, ncols_x, nchannels_y, nrows_x,
-                stride_row_x, stride_channel_x, stride_channel_y, (uint32_t) nchannels_dst);
+                stride_row_x, stride_channel_x, stride_channel_y, (uint32_t) nchannels_dst, soa_up);
         };
         switch (mwr_rpb) {
             case 2:  launch_mwr(std::integral_constant<int, 2>{}); break;
@@ -2695,7 +3050,7 @@ void mul_mat_vec_q_moe_launch(
             cold_base, (uint32_t) n_res_cold, cold_channel_stride, cold_row_stride,
             cold_gate_base, (uint32_t) cold_gate_n_res, cold_gate_channel_stride, cold_gate_row_stride,
             cpu_up_ids_a, cpu_gate_ids_a, cpu_ids_stride_a, fb_flag_a,
-            fb_up_pool_only_a, fb_gate_pool_only_a);
+            fb_up_pool_only_a, fb_gate_pool_only_a, soa_up, soa_gate);
     };
     const auto launch = [&](auto rpb_c, auto fusion_c) {
         launch_raw(rpb_c, fusion_c, vx, vy, ids, fusion_k, ids_stride, nullptr, nullptr, 0u, nullptr);

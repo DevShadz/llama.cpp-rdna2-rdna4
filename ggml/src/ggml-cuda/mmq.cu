@@ -2,6 +2,7 @@
 #include "common-context.cuh"
 #include "common-rdna-host.cuh"
 #include "mmq.cuh"
+#include "preshuffle.cuh"
 #include "hyperconn.cuh"
 #include "mmq-config.cuh"
 #include "mmq-moe-kq-f16.cuh"
@@ -1240,6 +1241,14 @@ void ggml_cuda_mul_mat_q(
     args.l1_gate      = (fusion && fusion->gate) ? mmq_resolve_prefill_l1(fusion->gate, id, stream) : moe_cache_l1_src{};
     args.l1_src0      = src0;
     args.l1_gate_src0 = (fusion && fusion->gate) ? fusion->gate : nullptr;
+    if (src0->type == GGML_TYPE_IQ4_XS) {
+        if (ggml_cuda_preshuffle_is_iq4_xs_soa(id, src0->data)) {
+            args.soa_mask |= 1u;
+        }
+        if (fusion && fusion->gate && ggml_cuda_preshuffle_is_iq4_xs_soa(id, fusion->gate->data)) {
+            args.soa_mask |= 2u;
+        }
+    }
 
     if (fusion && fusion->gate) {
         // fused gate+up: the gate weights share the up weights' shape, strides
